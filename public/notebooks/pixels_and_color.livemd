@@ -1,10 +1,8 @@
-# Image Representation & Color Spaces
+# Color Spaces & HSV Segmentation
 
-In OpenCV and Evision, every image is an `%Evision.Mat{}` stored in **row-major BGR order** with shape `{height, width, channels}`. Step through each cell below to see how color-space conversion and lookup tables transform an image stage by stage.
+In OpenCV and Evision, every image is an `%Evision.Mat{}` stored in **row-major BGR order** with shape `{height, width, channels}`. Step through the four stages below to isolate a red object cleanly in HSV space.
 
-## Step 1: Load Image & Convert BGR to HSV
-
-Thresholding a color in RGB is fragile because lighting changes all three channels together. Converting to **HSV** (*Hue, Saturation, Value*) decouples color ($H$) from brightness ($V$).
+## Step 1: Load the BGR Image
 
 ```elixir
 img = Evision.imread("/opt/evision/samples/warp_perspective.png")
@@ -12,13 +10,17 @@ IO.puts("Loaded shape: #{inspect(img.shape)}, type: #{inspect(img.type)}")
 img |> imshow("1. Original BGR")
 ```
 
+## Step 2: Convert BGR to HSV
+
+Thresholding a color in RGB is fragile because lighting changes all three channels together. Converting to **HSV** (*Hue, Saturation, Value*) decouples color ($H$) from brightness ($V$).
+
 ```elixir
 hsv = Evision.cvtColor(img, Evision.Constant.cv_COLOR_BGR2HSV())
 IO.puts("Converted to HSV: #{inspect(hsv.shape)}")
 hsv |> imshow("2. HSV Channels")
 ```
 
-## Step 2: Dual-Band Red Hue Mask (`inRange`)
+## Step 3: Dual-Band Red Hue Mask (`inRange`)
 
 In OpenCV's 8-bit HSV space, hue $H \in [0, 180)$ wraps around at red ($0^\circ\text{--}10^\circ$ and $170^\circ\text{--}180^\circ$). Combining both bands cleanly isolates the red quadrilateral **B**:
 
@@ -31,39 +33,10 @@ IO.puts("Segmented red pixels: #{Evision.countNonZero(mask)}")
 mask |> imshow("3. Red HSV Mask")
 ```
 
-## Step 3: Apply Mask to Extract the Object
+## Step 4: Apply Mask to Extract the Object
 
 ```elixir
 mask_bgr = Evision.cvtColor(mask, Evision.Constant.cv_COLOR_GRAY2BGR())
 segmented = Evision.Mat.bitwise_and(img, mask_bgr)
 segmented |> imshow("4. Extracted Red Card")
-```
-
-## Step 4: Fast Gamma Correction via `Nx` Lookup Table (`Evision.lut`)
-
-Computing a floating-point power law on every pixel of a large image is slow. Production CV pipelines compute a **256-entry lookup table (LUT)** once in `Nx` and apply it in native C++ in ~1 ms:
-
-$$\text{LUT}[v] = \operatorname{round}\!\left(255 \cdot \left(\frac{v}{255}\right)^{\gamma}\right), \qquad v \in \{0, 1, \dots, 255\}$$
-
-```elixir
-photo = Evision.imread("/opt/evision/samples/dnn_detection_test.jpg")
-gamma = 0.55
-
-lut =
-  Nx.iota({1, 256}, backend: Nx.BinaryBackend)
-  |> Nx.divide(255.0)
-  |> Nx.pow(gamma)
-  |> Nx.multiply(255.0)
-  |> Nx.round()
-  |> Nx.clip(0, 255)
-  |> Nx.as_type(:u8)
-  |> Evision.Mat.from_nx()
-
-corrected = Evision.lut(photo, lut)
-{b0, g0, r0, _} = Evision.mean(photo)
-{b1, g1, r1, _} = Evision.mean(corrected)
-
-IO.puts("Mean BGR before={#{round(b0)}, #{round(g0)}, #{round(r0)}} -> after={#{round(b1)}, #{round(g1)}, #{round(r1)}}")
-photo |> imshow("Original Photo")
-corrected |> imshow("Gamma = #{gamma}")
 ```

@@ -1,0 +1,46 @@
+# Nx Interop & Gamma Lookup Table
+
+`Evision.Mat` converts directly to and from `Nx.Tensor`, letting you compute lookup tables or pixel statistics in Elixir and apply them in native OpenCV C++.
+
+## Step 1: Load Photo & Inspect Channel Statistics in `Nx`
+
+```elixir
+photo = Evision.imread("/opt/evision/samples/dnn_detection_test.jpg")
+tensor = Evision.Mat.to_nx(photo, Nx.BinaryBackend)
+
+[mean_b, mean_g, mean_r] =
+  tensor
+  |> Nx.mean(axes: [0, 1])
+  |> Nx.to_flat_list()
+  |> Enum.map(&Float.round(&1, 1))
+
+IO.puts("Shape #{inspect(photo.shape)}, mean BGR = {#{mean_b}, #{mean_g}, #{mean_r}}")
+photo |> imshow("1. Original Photo")
+```
+
+## Step 2: Fast Gamma Correction via 256-Entry LUT (`Evision.lut`)
+
+Computing a floating-point power law on every pixel of a large image is slow. Production CV pipelines compute a **256-entry lookup table (LUT)** once in `Nx` and apply it in native C++ in ~1 ms:
+
+$$\text{LUT}[v] = \operatorname{round}\!\left(255 \cdot \left(\frac{v}{255}\right)^{\gamma}\right), \qquad v \in \{0, 1, \dots, 255\}$$
+
+```elixir
+gamma = 0.55
+
+lut =
+  Nx.iota({1, 256}, backend: Nx.BinaryBackend)
+  |> Nx.divide(255.0)
+  |> Nx.pow(gamma)
+  |> Nx.multiply(255.0)
+  |> Nx.round()
+  |> Nx.clip(0, 255)
+  |> Nx.as_type(:u8)
+  |> Evision.Mat.from_nx()
+
+corrected = Evision.lut(photo, lut)
+{b0, g0, r0, _} = Evision.mean(photo)
+{b1, g1, r1, _} = Evision.mean(corrected)
+
+IO.puts("Mean BGR before={#{round(b0)}, #{round(g0)}, #{round(r0)}} -> after={#{round(b1)}, #{round(g1)}, #{round(r1)}}")
+corrected |> imshow("2. Gamma = #{gamma}")
+```
