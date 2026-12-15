@@ -47,5 +47,14 @@ export const RUNTIME_CONFIG = {
   },
   defaultWispUrl: defaultWisp,
   wispOverride,
+  fetchRoutes:
+    params.get("routes") === "0"
+      ? undefined
+      : {
+          "raw.githubusercontent.com": "https://raw.githubusercontent.com",
+          "huggingface.co": "https://huggingface.co",
+          "cdn.jsdelivr.net": "https://cdn.jsdelivr.net",
+          "pypi.org": "https://pypi.org",
+        },
   cpusOverride: Number.isFinite(cpusParam) && cpusParam >= 1 && cpusParam <= 16 ? Math.floor(cpusParam) : null,
 };

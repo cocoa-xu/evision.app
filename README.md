@@ -36,12 +36,13 @@ Then open `http://localhost:8080`.
 - `?wisp=<wss-url>`: use your own Wisp proxy server, or `?wisp=0` to boot offline.
 - `?cpus=<1..16>`: override guest vCPU count for the session.
 
-## Deployment (Cloudflare Pages + R2)
+## Deployment (Cloudflare Workers Static Assets + R2)
 
-1. Connect this repository to Cloudflare Pages with build command `npm run build` and output directory `public`.
-2. `public/_headers` enables `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (required for multi-CPU `SharedArrayBuffer`, OPFS, and Service Worker Livebook bridge).
-3. Host the compressed `.erofs` images in Cloudflare R2 (or any HTTP Range-capable CDN) with `Access-Control-Allow-Origin`, `Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges`, and `Cross-Origin-Resource-Policy: cross-origin`.
-4. If self-hosting on another origin, configure your own Wisp proxy URL via `public/config.js` or `?wisp=wss://...`.
+1. In Cloudflare Dashboard -> Workers & Pages -> Create application -> From Git repository -> Connect GitHub, select `cocoa-xu/evision.app`.
+2. Build command: `npm run build`, Deploy command: `npx wrangler deploy` (uses `wrangler.jsonc` with `assets.directory = "./public"`). Static asset requests are free and unlimited on the Free plan.
+3. `public/_headers` enables `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (required for multi-CPU `SharedArrayBuffer`, OPFS, and Service Worker Livebook bridge).
+4. Host the compressed `.erofs` images in Cloudflare R2 (or any HTTP Range-capable CDN) with `Access-Control-Allow-Origin`, `Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges`, and `Cross-Origin-Resource-Policy: cross-origin`.
+5. If self-hosting on another origin, configure your own Wisp proxy URL via `public/config.js` or `?wisp=wss://...`.
 
 ## License
 

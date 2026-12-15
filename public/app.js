@@ -2513,7 +2513,14 @@ async function bootVM() {
   const tBoot = performance.now();
 
   const netSpec = configuredWispUrl
-    ? { kind: "net", backend: { kind: "wisp", servers: [configuredWispUrl] } }
+    ? {
+        kind: "net",
+        backend: {
+          kind: "wisp",
+          servers: [configuredWispUrl],
+          ...(RUNTIME_CONFIG.fetchRoutes ? { routes: RUNTIME_CONFIG.fetchRoutes } : {}),
+        },
+      }
     : undefined;
   metrics.netState = configuredWispUrl ? `Wisp (${configuredWispUrl})` : "Offline";
 
