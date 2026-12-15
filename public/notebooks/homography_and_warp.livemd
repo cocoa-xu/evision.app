@@ -1,0 +1,60 @@
+# Projective Geometry & Homography
+
+Any two views of a planar surface are related by a $3 \times 3$ **homography matrix** $H$ acting on homogeneous coordinates $\mathbf{p} = (u, v, 1)^\top$:
+
+$$\mathbf{p}' \sim H \mathbf{p}, \qquad H = \begin{bmatrix} h_{11} & h_{12} & h_{13} \\ h_{21} & h_{22} & h_{23} \\ h_{31} & h_{32} & 1 \end{bmatrix}$$
+
+With 8 degrees of freedom, **4 non-collinear corner correspondences** uniquely determine $H$.
+
+## Step 1: Load Image & Mark the 4 Source Corners
+
+In `warp_perspective.png`, the four red dots mark the corners of tilted quadrilateral **B** in *(TL, TR, BR, BL)* order: `(136, 113)`, `(206, 130)`, `(173, 207)`, `(132, 196)`.
+
+```elixir
+img = Evision.imread("/opt/evision/samples/warp_perspective.png")
+{h, w, _} = img.shape
+corners = [{136, 113}, {206, 130}, {173, 207}, {132, 196}]
+src = Nx.tensor([[136, 113], [206, 130], [173, 207], [132, 196]], type: :f32)
+
+annotated =
+  corners
+  |> Enum.with_index(1)
+  |> Enum.reduce(img, fn {{cx, cy}, idx}, acc ->
+    acc
+    |> Evision.circle({cx, cy}, 5, {0, 255, 0}, thickness: 2)
+    |> Evision.putText(Integer.to_string(idx), {cx + 6, cy - 4},
+        Evision.Constant.cv_FONT_HERSHEY_SIMPLEX(), 0.45, {0, 180, 0}, thickness: 1)
+  end)
+
+annotated |> imshow("1. Source Corners")
+```
+
+## Step 2: Solve $H$ & Crop a Flat Fronto-Parallel Card
+
+```elixir
+dst_crop = Nx.tensor([[0, 0], [219, 0], [219, 259], [0, 259]], type: :f32)
+h_crop = Evision.getPerspectiveTransform(src, dst_crop)
+IO.puts("Homography H (3x3):\n#{inspect(Evision.Mat.to_nx(h_crop, Nx.BinaryBackend))}")
+
+Evision.warpPerspective(img, h_crop, {220, 260}) |> imshow("2. Rectified Card B")
+```
+
+## Step 3: Rectify Card B In-Place Across the Full Scene
+
+Keep the brick wall in context while snapping quadrilateral **B** to an axis-aligned rectangle matching its true Euclidean edge lengths:
+
+```elixir
+hypot = fn {x1, y1}, {x2, y2} -> :math.sqrt(:math.pow(x1 - x2, 2) + :math.pow(y1 - y2, 2)) end
+out_w = round(hypot.({136, 113}, {206, 130}))
+out_h = round(hypot.({136, 113}, {132, 196}))
+
+dst_scene = Nx.tensor([
+  [136, 113],
+  [136 + out_w - 1, 113],
+  [136 + out_w - 1, 113 + out_h - 1],
+  [136, 113 + out_h - 1]
+], type: :f32)
+
+h_scene = Evision.getPerspectiveTransform(src, dst_scene)
+Evision.warpPerspective(img, h_scene, {w, h}) |> imshow("3. Rectified Full Scene")
+```

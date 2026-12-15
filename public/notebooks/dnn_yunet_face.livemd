@@ -1,0 +1,53 @@
+# Neural Vision: YuNet Face Detection (ONNX)
+
+OpenCV's `DNN` module runs ONNX graphs natively in C++ with zero external ML runtime dependencies. **YuNet** (~228 KB) predicts face bounding boxes $(x, y, w, h)$ and **5 facial landmarks** (eyes, nose tip, mouth corners).
+
+## Step 1: Download & Cache YuNet ONNX (Saved on OPFS Disk)
+
+The model is downloaded once into persistent `/workspace/yunet.onnx` (backed by your 4 GiB OPFS disk):
+
+```elixir
+model = "/workspace/yunet.onnx"
+url = "https://github.com/opencv/opencv_zoo/raw/fd2da740ebc6d0fe489d86cb55133148978cd82e/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+
+unless File.exists?(model) do
+  IO.puts("Downloading YuNet ONNX (228 KB)...")
+  {_, 0} = System.cmd("curl", ["-fsSL", url, "-o", model])
+end
+
+IO.puts("Model ready: #{model} (#{File.stat!(model).size} bytes)")
+detector = Evision.FaceDetectorYN.create(model, "", {480, 360}, score_threshold: 0.65)
+```
+
+## Step 2: Run Live Inference on `/dev/video0` (Webcam)
+
+```elixir
+live_camera("Live, YuNet Face Detection", fn frame ->
+  {h, w, _} = frame.shape
+  Evision.FaceDetectorYN.setInputSize(detector, {w, h})
+  {_, faces} = Evision.FaceDetectorYN.detect(detector, frame)
+
+  case faces do
+    %Evision.Mat{shape: {n, 15}} when n > 0 ->
+      rows = faces |> Evision.Mat.to_nx() |> Nx.to_list()
+      Enum.reduce(rows, frame, fn [x, y, bw, bh, re_x, re_y, le_x, le_y, n_x, n_y, rm_x, rm_y, lm_x, lm_y, score], acc ->
+        acc
+        |> Evision.rectangle({round(x), round(y)}, {round(x + bw), round(y + bh)}, {74, 222, 128}, thickness: 2)
+        |> Evision.circle({round(re_x), round(re_y)}, 3, {56, 189, 248}, thickness: -1)
+        |> Evision.circle({round(le_x), round(le_y)}, 3, {56, 189, 248}, thickness: -1)
+        |> Evision.circle({round(n_x), round(n_y)}, 3, {250, 204, 21}, thickness: -1)
+        |> Evision.circle({round(rm_x), round(rm_y)}, 3, {244, 114, 182}, thickness: -1)
+        |> Evision.circle({round(lm_x), round(lm_y)}, 3, {244, 114, 182}, thickness: -1)
+        |> Evision.putText("#{Float.round(score * 100, 1)}%", {round(x), max(16, round(y) - 6)},
+            Evision.Constant.cv_FONT_HERSHEY_SIMPLEX(), 0.52, {74, 222, 128}, thickness: 2)
+      end)
+
+    _ ->
+      frame
+  end
+end)
+```
+
+## Evaluate YuNet on a Local Portrait Photo
+
+<!--WIDGET:yunet-photo-->

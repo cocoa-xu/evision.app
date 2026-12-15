@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>evision.app</title>
+  <link rel="icon" href="/evision-logo.png" type="image/png" />
+  <link rel="stylesheet" href="/vendor/xterm.min.css" />
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
+  <link id="hljs-theme" rel="stylesheet" href="/vendor/hljs/github.min.css" />
+  <link rel="stylesheet" href="/desktop.css" />
+</head>
+<body>
+  <canvas id="wallpaper-canvas" aria-hidden="true"></canvas>
+
+  <main id="desktop" aria-label="Evision web desktop"></main>
+
+  <footer id="taskbar" role="toolbar" aria-label="Taskbar">
+    <div class="tb-left">
+      <button id="btn-tb-brand" class="tb-brand" title="Open application menu">
+        <img class="tb-brand-img" src="/evision-logo.png" alt="Evision" />
+        <span>evision.app</span>
+      </button>
+      <div class="tb-sep"></div>
+      <div id="taskbar-windows" style="display:flex;align-items:center;gap:4px;"></div>
+      <div class="tb-sep tb-hide-mobile"></div>
+      <button id="btn-tb-tutorial" class="tb-win-btn" title="Open Notebooks">
+        <span id="tb-ico-tutorial" class="win-icon"></span>
+        <span class="lbl">Notebooks</span>
+      </button>
+      <button id="btn-tb-playground" class="tb-win-btn" title="Open Playground">
+        <span id="tb-ico-playground" class="win-icon"></span>
+        <span class="lbl">Playground</span>
+      </button>
+      <button id="btn-tb-livebook" class="tb-win-btn" title="Open Livebook">
+        <span id="tb-ico-livebook" class="win-icon"></span>
+        <span class="lbl">Livebook</span>
+      </button>
+      <button id="btn-tb-new-term" class="tb-win-btn tb-hide-mobile" title="Open a new Terminal window">
+        <span id="tb-ico-new-term" class="win-icon"></span>
+        <span class="lbl">Terminal</span>
+      </button>
+    </div>
+
+    <div class="tb-right">
+      <button id="btn-tb-images" class="tb-tray-pill" style="display:none;" title="Manage open image windows">
+        <span id="tb-img-ico" class="win-icon"></span>
+        <span id="tb-img-count" style="font-variant-numeric:tabular-nums;font-weight:600;">0</span>
+      </button>
+      <button id="btn-tb-camera" class="tb-tray-pill tb-hide-mobile" title="V4L2 camera (/dev/video0), Idle">
+        <span id="tb-cam-ico" class="win-icon"></span>
+        <span id="tb-cam-dot" class="dot" style="display:none;"></span>
+      </button>
+      <button id="btn-tb-status" class="tb-tray-pill" title="Booting Linux...">
+        <span id="tb-dot" class="dot busy"></span>
+      </button>
+      <button id="btn-tb-tile" class="tb-tray-pill tb-hide-mobile" title="Tile workspace"></button>
+      <button id="btn-tb-theme" class="tb-tray-pill" title="Toggle light or dark theme"></button>
+      <div id="tb-clock" class="tb-clock">
+        <div class="time" id="clock-time">--:--</div>
+        <div class="date" id="clock-date">--/--/----</div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Self-hosted COEP-safe vendor libraries -->
+  <script src="/vendor/xterm.min.js"></script>
+  <script src="/vendor/addon-fit.min.js"></script>
+  <script src="/vendor/marked.min.js"></script>
+  <script src="/vendor/katex/katex.min.js"></script>
+  <script src="/vendor/hljs/highlight.min.js"></script>
+  <script src="/vendor/hljs/elixir.min.js"></script>
+  <script src="/vendor/hljs/bash.min.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

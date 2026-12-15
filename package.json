@@ -1,0 +1,14 @@
+{
+  "name": "evision.app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Interactive browser desktop for Evision (OpenCV 5.1.0), Elixir, Livebook, and Pythonx on WebAssembly Linux",
+  "scripts": {
+    "build": "node scripts/prepare_pages.mjs",
+    "dev": "python3 scripts/dev_server.py"
+  },
+  "dependencies": {
+    "unkernel": "0.3.0-261211-8c60aa6"
+  }
+}

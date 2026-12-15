@@ -1,0 +1,26 @@
+# Dependencies & generated runtime assets
+node_modules/
+public/unkernel/
+public/distros/
+
+# Local secrets & Cloudflare deployment configs
+.dev.vars
+.env
+.env.*
+wrangler.toml
+.wrangler/
+
+# Large EROFS disk images & local build artifacts
+*.erofs
+*.img
+out/
+staging/
+downloads/
+build_cache/
+tools/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

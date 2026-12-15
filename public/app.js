@@ -1,0 +1,2822 @@
+// ==========================================================================
+// evision.app, Frosted-Glass Web Desktop powered by unkernel + Evision 1.2
+// Features: OTP 29 + Elixir 1.20 + OpenCV 5.1.0 + Native .livemd Stepper
+//           + 4 GiB OPFS Persistent Disk + V4L2 Camera + WebGPU + Wisp Net
+// ==========================================================================
+import { checkSupport, createKernel } from "/unkernel/dist/web.mjs";
+import { RUNTIME_CONFIG } from "/config.js";
+import { ICONS, WallpaperRenderer, WindowManager } from "/wm.js";
+import { NOTEBOOKS, parseLivemd, renderMarkdownWithMath, escapeHtml } from "/livemd.js";
+import { VirtualCameraHub } from "/camera.js";
+import { createLivebookBridge } from "/bridge/livebook_bridge.js";
+
+const $ = (id) => document.getElementById(id);
+
+// ---------- Global Desktop State ----------
+const wallpaper = new WallpaperRenderer($("wallpaper-canvas"));
+const wm = new WindowManager($("desktop"), $("taskbar-windows"));
+
+let vm = null;
+let vmReady = false;
+let daemon = null;
+let daemonWriter = null;
+let reqCounter = 0;
+const pendingEvals = new Map();
+let evalBusy = false;
+
+let configuredCpus =
+  RUNTIME_CONFIG.cpusOverride ??
+  Math.max(1, Math.min(16, Number(localStorage.getItem("evision_cpus")) || 8));
+let configuredWispUrl =
+  RUNTIME_CONFIG.wispOverride !== null
+    ? RUNTIME_CONFIG.wispOverride
+    : localStorage.getItem("evision_wisp_url") ?? RUNTIME_CONFIG.defaultWispUrl;
+
+let metrics = {
+  bootMs: null,
+  mountMs: null,
+  warmupMs: null,
+  daemonWarmupMs: null,
+  lastEvalMs: null,
+  otp: "29",
+  elixir: "1.20.5",
+  cpus: configuredCpus,
+  cpuLimit: null,
+  gpuAdapter: "Checking…",
+  netState: "Connecting…",
+  storageState: "Checking…",
+};
+
+let currentTheme = localStorage.getItem("evision_theme") || "light";
+let currentNotebookId = NOTEBOOKS[0].id;
+const notebookCache = new Map(); // file -> raw .livemd text
+let liveCameraStopping = false;
+
+// Open terminals & ordered imshow window registry
+const terminalWindows = new Map();
+let activeTerminalWinId = "terminal-main";
+let extraTermCounter = 1;
+const imshowWindows = new Map(); // title -> ctrl
+const imshowOrder = []; // ordered array of titles for Left / Right / Others / Tile!
+const shmCleanupQueue = [];
+let activePopMenu = null;
+
+// Switchable V4L2 Camera Hub (/dev/video0)
+const cameraHub = new VirtualCameraHub({
+  onStateChange: (st) => syncCameraUI(st),
+});
+
+// Lazy on-demand Livebook v0.19.12 + Pythonx v0.4.12 state
+let livebookBridge = null;
+let livebookProc = null;
+let livebookState = "idle"; // "idle" | "starting" | "ready" | "error"
+let livebookStartPromise = null;
+let livebookMounted = false;
+let livebookNotebooksSynced = false;
+let livebookBootSec = null;
+let livebookPendingRoute = null;
+let livebookTransport = localStorage.getItem("evision_livebook_transport") || "websocket";
+let livebookRefs = null; // { stageEl, statusEl, logEl, iframe, transportSel, btnReload, btnHome, btnRestart }
+let livebookLogLines = [];
+
+// UI Refs
+let pgEditor = null;
+let pgHighlightCode = null;
+let pgHighlightPre = null;
+let pgGutter = null;
+let pgConsole = null;
+let pgRunBtn = null;
+let pgTimingEl = null;
+let pgDefaultTitle = "Preview";
+let tutorialTimingEl = null;
+let tutorialBodyEl = null;
+let tutorialSidebarEl = null;
+let camWidgetRefs = null;
+let machineStatEls = {};
+let machineUpdateTimer = null;
+
+// ---------- Helpers ----------
+function toBase64Utf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function sniffImageMime(bytes) {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return "image/png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) {
+    return "image/webp";
+  }
+  return "image/png";
+}
+
+function formatMB(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function setStatus(kind, msg) {
+  $("tb-dot").className = "dot " + kind;
+  $("btn-tb-status").title = msg;
+}
+
+function getXtermTheme(theme) {
+  if (theme === "dark") {
+    return {
+      background: "rgba(0, 0, 0, 0)",
+      foreground: "#e8eef9",
+      cursor: "#60a5fa",
+      cursorAccent: "#0f172a",
+      selectionBackground: "rgba(96, 165, 250, 0.32)",
+      black: "#1e293b",
+      red: "#f87171",
+      green: "#4ade80",
+      yellow: "#fbbf24",
+      blue: "#60a5fa",
+      magenta: "#c084fc",
+      cyan: "#22d3ee",
+      white: "#f1f5f9",
+      brightBlack: "#64748b",
+      brightRed: "#fca5a5",
+      brightGreen: "#86efac",
+      brightYellow: "#fde047",
+      brightBlue: "#93c5fd",
+      brightMagenta: "#d8b4fe",
+      brightCyan: "#67e8f9",
+      brightWhite: "#ffffff",
+    };
+  }
+  return {
+    background: "rgba(0, 0, 0, 0)",
+    foreground: "#141c2c",
+    cursor: "#2563eb",
+    cursorAccent: "#ffffff",
+    selectionBackground: "rgba(37, 99, 235, 0.22)",
+    black: "#1e293b",
+    red: "#dc2626",
+    green: "#15803d",
+    yellow: "#b45309",
+    blue: "#1d4ed8",
+    magenta: "#7e22ce",
+    cyan: "#0e7490",
+    white: "#f8fafc",
+    brightBlack: "#475569",
+    brightRed: "#ef4444",
+    brightGreen: "#16a34a",
+    brightYellow: "#d97706",
+    brightBlue: "#2563eb",
+    brightMagenta: "#9333ea",
+    brightCyan: "#0891b2",
+    brightWhite: "#0f172a",
+  };
+}
+
+function applyTheme(theme) {
+  currentTheme = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = currentTheme;
+  localStorage.setItem("evision_theme", currentTheme);
+
+  $("hljs-theme").href =
+    currentTheme === "dark" ? "/vendor/hljs/github-dark.min.css" : "/vendor/hljs/github.min.css";
+  $("btn-tb-theme").innerHTML = currentTheme === "dark" ? ICONS.sun : ICONS.moon;
+
+  const xt = getXtermTheme(currentTheme);
+  for (const tw of terminalWindows.values()) {
+    tw.applyTheme(xt);
+  }
+  syncMachineSettingsUI();
+}
+
+async function probeWebGPU() {
+  if (!navigator.gpu) {
+    metrics.gpuAdapter = "Unavailable";
+    return false;
+  }
+  try {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) {
+      metrics.gpuAdapter = "No adapter";
+      return false;
+    }
+    const info =
+      adapter.info || (typeof adapter.requestAdapterInfo === "function" ? await adapter.requestAdapterInfo() : {});
+    const parts = [info.vendor, info.architecture, info.description].filter(Boolean);
+    metrics.gpuAdapter = parts.length ? parts.join(", ") : "WebGPU Active";
+    return true;
+  } catch {
+    metrics.gpuAdapter = "WebGPU Active";
+    return true;
+  }
+}
+
+// ---------- Floating Popup Menu Helper (for imshow batch actions) ----------
+function closePopMenu() {
+  if (activePopMenu) {
+    activePopMenu.remove();
+    activePopMenu = null;
+  }
+}
+
+document.addEventListener("pointerdown", (e) => {
+  if (activePopMenu && !activePopMenu.contains(e.target)) {
+    closePopMenu();
+  }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closePopMenu();
+});
+
+function showPopMenu(anchorX, anchorY, items, alignBottom = false) {
+  closePopMenu();
+  const menu = document.createElement("div");
+  menu.className = "pop-menu";
+
+  for (const it of items) {
+    if (it.sep) {
+      const sep = document.createElement("div");
+      sep.className = "pop-sep";
+      menu.appendChild(sep);
+    } else if (it.heading) {
+      const h = document.createElement("div");
+      h.className = "pop-head";
+      h.textContent = it.heading;
+      menu.appendChild(h);
+    } else {
+      const btn = document.createElement("button");
+      btn.className = "pop-item" + (it.danger ? " danger" : "");
+      btn.disabled = Boolean(it.disabled);
+      btn.innerHTML = `<span>${escapeHtml(it.label)}</span>` + (it.hint ? `<span style="opacity:.55;font-size:11px;">${escapeHtml(it.hint)}</span>` : "");
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closePopMenu();
+        it.onClick?.();
+      });
+      menu.appendChild(btn);
+    }
+  }
+
+  document.body.appendChild(menu);
+  const mw = menu.offsetWidth;
+  const mh = menu.offsetHeight;
+  const left = Math.max(8, Math.min(window.innerWidth - mw - 8, anchorX));
+  const top = alignBottom
+    ? Math.max(8, anchorY - mh - 6)
+    : Math.max(8, Math.min(window.innerHeight - mh - 52, anchorY));
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+  activePopMenu = menu;
+}
+
+function openLauncherMenu(x, y) {
+  showPopMenu(
+    x,
+    y,
+    [
+      { heading: "Applications" },
+      { label: "Notebooks", onClick: () => openTutorialWindow() },
+      { label: "Playground", onClick: () => openPlaygroundWindow() },
+      { label: "Livebook", onClick: () => openLivebookWindow() },
+      { label: "New Terminal", onClick: () => openExtraTerminalWindow() },
+      { label: "Machine & Settings", onClick: () => openMachineWindow() },
+      { sep: true },
+      {
+        label: "Tile Workspace",
+        onClick: () => {
+          openTutorialWindow();
+          wm.tileDefaults("tutorial", "terminal-main");
+        },
+      },
+      {
+        label: "Tile All Images",
+        hint: imshowOrder.length ? String(imshowOrder.length) : "",
+        disabled: imshowOrder.length < 2,
+        onClick: () => tileImshowWindows(),
+      },
+      {
+        label: "Close All Images",
+        hint: imshowOrder.length ? String(imshowOrder.length) : "",
+        disabled: imshowOrder.length === 0,
+        danger: true,
+        onClick: () => closeImshowList([...imshowOrder]),
+      },
+      { sep: true },
+      { label: "Reset BEAM State", onClick: () => resetBeamBindings() },
+      { label: "Reboot Linux VM", danger: true, onClick: () => rebootVM() },
+    ],
+    true
+  );
+}
+
+// ---------- Taskbar & Clock ----------
+function initTaskbar() {
+  $("tb-ico-tutorial").innerHTML = ICONS.book;
+  $("tb-ico-playground").innerHTML = ICONS.code;
+  $("tb-ico-livebook").innerHTML = ICONS.livebook;
+  $("tb-ico-new-term").innerHTML = ICONS.plus;
+  $("tb-img-ico").innerHTML = ICONS.image;
+  $("tb-cam-ico").innerHTML = ICONS.camera;
+  $("btn-tb-tile").innerHTML = ICONS.tile;
+
+  $("btn-tb-brand").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const r = $("btn-tb-brand").getBoundingClientRect();
+    openLauncherMenu(r.left, r.top);
+  });
+  $("btn-tb-tutorial").addEventListener("click", () => openTutorialWindow());
+  $("btn-tb-playground").addEventListener("click", () => openPlaygroundWindow());
+  $("btn-tb-livebook").addEventListener("click", () => openLivebookWindow());
+  $("btn-tb-new-term").addEventListener("click", () => openExtraTerminalWindow());
+  $("btn-tb-status").addEventListener("click", () => openMachineWindow());
+  $("btn-tb-camera").addEventListener("click", () => {
+    openTutorialWindow();
+    if (tutorialSidebarEl) selectNotebook("v4l2_video", tutorialSidebarEl);
+  });
+  $("btn-tb-images").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const rect = $("btn-tb-images").getBoundingClientRect();
+    openTaskbarImagesMenu(rect.left, rect.top);
+  });
+  $("btn-tb-tile").addEventListener("click", () => {
+    openTutorialWindow();
+    wm.tileDefaults("tutorial", "terminal-main");
+  });
+  $("btn-tb-theme").addEventListener("click", () => {
+    applyTheme(currentTheme === "dark" ? "light" : "dark");
+  });
+
+  const tickClock = () => {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    $("clock-time").textContent = `${hh}:${mm}`;
+    $("clock-date").textContent = `${now.getMonth() + 1}/${now.getDate()}/${now.getFullYear()}`;
+  };
+  tickClock();
+  setInterval(tickClock, 15000);
+
+  const syncLaunchers = () => {
+    $("btn-tb-tutorial").style.display = wm.windows.has("tutorial") ? "none" : "inline-flex";
+    $("btn-tb-playground").style.display = wm.windows.has("playground") ? "none" : "inline-flex";
+    $("btn-tb-livebook").style.display = wm.windows.has("livebook") ? "none" : "inline-flex";
+  };
+  const origCreate = wm.createWindow.bind(wm);
+  wm.createWindow = (opts) => {
+    const rec = origCreate(opts);
+    syncLaunchers();
+    return rec;
+  };
+  const origClose = wm.close.bind(wm);
+  wm.close = (id) => {
+    origClose(id);
+    syncLaunchers();
+  };
+}
+
+function syncCameraUI(st) {
+  const dot = $("tb-cam-dot");
+  const btn = $("btn-tb-camera");
+  const infoText =
+    `V4L2 /dev/video0, ${st.statusText}` +
+    (st.streaming && st.format ? `, streaming ${st.format.width}x${st.format.height}` : ", idle");
+  if (btn) btn.title = infoText;
+  if (dot) {
+    if (st.streaming) {
+      dot.style.display = "inline-block";
+      dot.className = "dot ready";
+    } else {
+      dot.style.display = "none";
+    }
+  }
+  if (camWidgetRefs) {
+    camWidgetRefs.statusEl.textContent = infoText;
+    camWidgetRefs.modeBtns.forEach((b) => {
+      b.classList.toggle("active", b.dataset.camMode === st.mode);
+    });
+    camWidgetRefs.stopBtn.disabled = !st.streaming;
+  }
+}
+
+function syncImshowTaskbarBadge() {
+  const btn = $("btn-tb-images");
+  const cnt = $("tb-img-count");
+  if (!btn || !cnt) return;
+  const count = imshowOrder.length;
+  btn.style.display = count > 0 ? "inline-flex" : "none";
+  cnt.textContent = String(count);
+  btn.title = `${count} open image window${count === 1 ? "" : "s"}`;
+}
+
+// ==========================================================================
+// 1. Multi-Tab Frosted-Glass Terminal Window
+// ==========================================================================
+class TerminalWindowController {
+  constructor({ id, title, shortTitle, closable }) {
+    this.id = id;
+    this.tabs = [];
+    this.activeTabId = null;
+    this.tabSeq = 0;
+
+    const wrap = document.createElement("div");
+    wrap.style.cssText = "display:flex;flex-direction:column;flex:1 1 auto;min-height:0;";
+
+    this.tabbarEl = document.createElement("div");
+    this.tabbarEl.className = "term-tabbar";
+
+    this.tabsListEl = document.createElement("div");
+    this.tabsListEl.style.cssText = "display:flex;align-items:center;gap:4px;";
+
+    const btnNewTab = document.createElement("button");
+    btnNewTab.className = "term-new-tab";
+    btnNewTab.innerHTML = `${ICONS.plus}<span>New Tab</span>`;
+    btnNewTab.title = "Open a new bash shell tab";
+    btnNewTab.addEventListener("click", () => this.addTab({ spawnNow: !!vmReady }));
+
+    this.tabbarEl.appendChild(this.tabsListEl);
+    this.tabbarEl.appendChild(btnNewTab);
+
+    this.stageEl = document.createElement("div");
+    this.stageEl.className = "term-stage";
+
+    wrap.appendChild(this.tabbarEl);
+    wrap.appendChild(this.stageEl);
+
+    this.winRec = wm.createWindow({
+      id,
+      title,
+      shortTitle,
+      icon: ICONS.terminal,
+      glass: true,
+      closable,
+      w: 620,
+      h: 520,
+      minW: 360,
+      minH: 260,
+      contentEl: wrap,
+      onFocus: () => {
+        activeTerminalWinId = id;
+        const t = this.getActiveTab();
+        if (t) {
+          this.fitTab(t);
+          setTimeout(() => t.term.focus(), 10);
+        }
+      },
+      onResize: () => {
+        const t = this.getActiveTab();
+        if (t) this.fitTab(t);
+      },
+      onClose: () => {
+        for (const t of this.tabs) {
+          try { t.shell?.kill?.(); } catch {}
+          try { t.term?.dispose?.(); } catch {}
+        }
+        terminalWindows.delete(id);
+        if (activeTerminalWinId === id) activeTerminalWinId = "terminal-main";
+      },
+    });
+
+    terminalWindows.set(id, this);
+    this.addTab({ spawnNow: !!vmReady, isBootTab: id === "terminal-main" && !vmReady });
+  }
+
+  addTab({ spawnNow = true, isBootTab = false } = {}) {
+    const tabId = `${this.id}-tab-${++this.tabSeq}`;
+    const label = `bash #${this.tabSeq}`;
+
+    const tabBtn = document.createElement("button");
+    tabBtn.className = "term-tab";
+    tabBtn.innerHTML = `<span>${label}</span>`;
+
+    const closeSpan = document.createElement("span");
+    closeSpan.className = "term-tab-x";
+    closeSpan.textContent = "×";
+    closeSpan.title = "Close tab";
+    closeSpan.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.closeTab(tabId);
+    });
+    tabBtn.appendChild(closeSpan);
+
+    tabBtn.addEventListener("click", () => this.activateTab(tabId));
+    this.tabsListEl.appendChild(tabBtn);
+
+    const paneEl = document.createElement("div");
+    paneEl.className = "term-pane";
+    this.stageEl.appendChild(paneEl);
+
+    const term = new window.Terminal({
+      cursorBlink: true,
+      allowTransparency: true,
+      fontSize: 12.8,
+      lineHeight: 1.24,
+      fontFamily: '"SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+      theme: getXtermTheme(currentTheme),
+    });
+    const fitAddon = new window.FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(paneEl);
+
+    const tab = {
+      id: tabId,
+      label,
+      tabBtn,
+      paneEl,
+      term,
+      fitAddon,
+      shell: null,
+      connected: false,
+      isBootTab,
+    };
+
+    term.onData((data) => {
+      if (tab.shell) tab.shell.write(data);
+    });
+
+    this.tabs.push(tab);
+    this.activateTab(tabId);
+    this._updateCloseButtons();
+
+    if (spawnNow && vmReady) {
+      this.connectShell(tab);
+    } else if (!isBootTab && !vmReady) {
+      term.writeln("\x1b[2mWaiting for Linux VM to finish booting…\x1b[0m");
+    }
+
+    return tab;
+  }
+
+  _updateCloseButtons() {
+    const showX = this.tabs.length > 1;
+    for (const t of this.tabs) {
+      const x = t.tabBtn.querySelector(".term-tab-x");
+      if (x) x.style.display = showX ? "inline" : "none";
+    }
+  }
+
+  activateTab(tabId) {
+    this.activeTabId = tabId;
+    for (const t of this.tabs) {
+      const act = t.id === tabId;
+      t.tabBtn.classList.toggle("active", act);
+      t.paneEl.classList.toggle("active", act);
+    }
+    const active = this.getActiveTab();
+    if (active) {
+      this.fitTab(active);
+      setTimeout(() => active.term.focus(), 10);
+    }
+  }
+
+  closeTab(tabId) {
+    if (this.tabs.length <= 1) return;
+    const idx = this.tabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+    const [tab] = this.tabs.splice(idx, 1);
+    try { tab.shell?.kill?.(); } catch {}
+    try { tab.term?.dispose?.(); } catch {}
+    tab.tabBtn.remove();
+    tab.paneEl.remove();
+    this._updateCloseButtons();
+    if (this.activeTabId === tabId) {
+      const next = this.tabs[Math.max(0, idx - 1)];
+      if (next) this.activateTab(next.id);
+    }
+  }
+
+  getActiveTab() {
+    return this.tabs.find((t) => t.id === this.activeTabId) || this.tabs[0] || null;
+  }
+
+  fitTab(tab) {
+    if (!tab) return;
+    requestAnimationFrame(() => {
+      try {
+        tab.fitAddon.fit();
+        if (tab.shell && tab.term.cols && tab.term.rows) {
+          tab.shell.resize(tab.term.cols, tab.term.rows);
+        }
+      } catch {}
+    });
+  }
+
+  applyTheme(xt) {
+    for (const t of this.tabs) {
+      t.term.options.theme = xt;
+    }
+  }
+
+  writeBootLine(status, text, ms = null) {
+    const tab = this.tabs[0];
+    if (!tab) return;
+    const badge =
+      status === "OK"
+        ? "\x1b[32m  OK  \x1b[0m"
+        : status === "ERR"
+        ? "\x1b[31m FAIL \x1b[0m"
+        : "\x1b[36m INFO \x1b[0m";
+    const timing = ms != null ? ` \x1b[2m(${ms} ms)\x1b[0m` : "";
+    tab.term.writeln(`[${badge}] ${text}${timing}`);
+  }
+
+  // Clean Linux-style summary banner
+  writeBootBanner() {
+    const tab = this.tabs[0];
+    if (!tab) return;
+    const totalS = (((metrics.bootMs || 0) + (metrics.mountMs || 0) + (metrics.warmupMs || 0)) / 1000).toFixed(2);
+    const cpuLabel = `${metrics.cpus} vCPU${metrics.cpus > 1 ? "s" : ""}`;
+    tab.term.writeln("");
+    tab.term.writeln(
+      `  \x1b[1;35mevision.app\x1b[0m, ready in \x1b[1m${totalS} s\x1b[0m (${cpuLabel}, aarch64)`
+    );
+    tab.term.writeln(
+      `  OTP ${metrics.otp}, Elixir ${metrics.elixir}, Evision 1.2, OpenCV 5.1.0`
+    );
+    tab.term.writeln(
+      `  /dev/video0 (V4L2), WebGPU (${metrics.gpuAdapter.slice(0, 24)}), ${metrics.storageState}`
+    );
+    tab.term.writeln(
+      `  Try \x1b[36mevision-iex\x1b[0m or \x1b[36mimshow <file>\x1b[0m`
+    );
+    tab.term.writeln("");
+    tab.term.writeln("Welcome to \x1b[1mDebian GNU/Linux 13 (trixie)\x1b[0m on unkernel (aarch64)");
+  }
+
+  async connectAllPendingTabs() {
+    for (const tab of this.tabs) {
+      if (!tab.connected) {
+        await this.connectShell(tab);
+      }
+    }
+  }
+
+  async connectShell(tab) {
+    if (!vm || tab.connected) return;
+    tab.connected = true;
+    this.fitTab(tab);
+    try {
+      const shell = await vm.spawn("bash", ["-l"], {
+        cols: tab.term.cols || 80,
+        rows: tab.term.rows || 24,
+        user: "root",
+        cwd: "/workspace",
+        env: {
+          PATH: "/opt/evision/bin:/opt/evision/elixir/bin:/opt/evision/erlang/bin:/run/kw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          TERM: "xterm-256color",
+          ELIXIR_ERL_OPTIONS: "+fnu",
+          ERL_LIBS: "/opt/evision/apps",
+          MIX_HOME: "/data/mix",
+          HEX_HOME: "/data/hex",
+          XDG_CACHE_HOME: "/data/cache",
+          PYTHONX_CACHE_DIR: "/data/cache/pythonx",
+          PS1: "\\[\\e[36m\\]evision\\[\\e[0m\\]:\\[\\e[34m\\]\\w\\[\\e[0m\\]\\$ ",
+        },
+      });
+      tab.shell = shell;
+      const dec = new TextDecoder();
+      shell.output
+        .pipeTo(
+          new WritableStream({
+            write(chunk) {
+              tab.term.write(dec.decode(chunk, { stream: true }));
+            },
+          })
+        )
+        .catch(() => {});
+      this.fitTab(tab);
+    } catch (e) {
+      tab.connected = false;
+      tab.term.writeln(`\r\n\x1b[31mFailed to spawn bash: ${e.message}\x1b[0m`);
+    }
+  }
+
+  sendCommand(cmd) {
+    const tab = this.getActiveTab();
+    if (!tab || !tab.shell) return false;
+    wm.focus(this.id);
+    tab.shell.write(cmd.trimEnd() + "\n");
+    tab.term.focus();
+    return true;
+  }
+}
+
+function openExtraTerminalWindow() {
+  extraTermCounter += 1;
+  const id = `terminal-extra-${extraTermCounter}`;
+  new TerminalWindowController({
+    id,
+    title: `Terminal #${extraTermCounter}`,
+    shortTitle: `Terminal #${extraTermCounter}`,
+    closable: true,
+  });
+}
+
+function runBashInTerminal(cmd) {
+  const tw = terminalWindows.get(activeTerminalWinId) || terminalWindows.get("terminal-main");
+  if (!tw) return;
+  tw.sendCommand(cmd);
+}
+
+// ==========================================================================
+// 2. Dynamic imshow Desktop Windows + Batch Management (Tile / Close L/R/Others/All)
+// ==========================================================================
+function closeImshowList(titles) {
+  for (const t of [...titles]) {
+    const ctrl = imshowWindows.get(t);
+    if (ctrl) wm.close(ctrl.winId);
+  }
+}
+
+function tileImshowWindows() {
+  const list = imshowOrder.map((t) => imshowWindows.get(t)).filter(Boolean);
+  if (!list.length || wm.isMobile()) return;
+
+  const stage = wm.getStageRect();
+  const tutOpen = wm.windows.has("tutorial") && !wm.windows.get("tutorial").minimized;
+  const startX = tutOpen ? Math.min(Math.round(stage.w * 0.44), (wm.windows.get("tutorial").el.offsetWidth || 560) + 28) : 16;
+  const areaW = Math.max(360, stage.w - startX - 16);
+  const areaH = Math.max(300, stage.h - 32);
+
+  const cols = list.length <= 1 ? 1 : list.length <= 4 ? 2 : Math.ceil(Math.sqrt(list.length));
+  const rows = Math.ceil(list.length / cols);
+  const gap = 12;
+  const cellW = Math.max(300, Math.floor((areaW - gap * (cols - 1)) / cols));
+  const cellH = Math.max(230, Math.floor((areaH - gap * (rows - 1)) / rows));
+
+  list.forEach((ctrl, idx) => {
+    const r = Math.floor(idx / cols);
+    const c = idx % cols;
+    wm.restore(ctrl.winId);
+    wm.setRect(ctrl.winId, {
+      x: startX + c * (cellW + gap),
+      y: 16 + r * (cellH + gap),
+      w: cellW,
+      h: cellH,
+    });
+  });
+}
+
+function openImshowContextMenu(title, x, y, alignBottom = false) {
+  const idx = imshowOrder.indexOf(title);
+  const leftTitles = idx > 0 ? imshowOrder.slice(0, idx) : [];
+  const rightTitles = idx >= 0 && idx < imshowOrder.length - 1 ? imshowOrder.slice(idx + 1) : [];
+  const otherTitles = imshowOrder.filter((t) => t !== title);
+
+  showPopMenu(
+    x,
+    y,
+    [
+      { heading: `Image Windows (${imshowOrder.length})` },
+      {
+        label: "Tile All Images",
+        hint: `${imshowOrder.length}`,
+        disabled: imshowOrder.length < 2,
+        onClick: () => tileImshowWindows(),
+      },
+      { sep: true },
+      {
+        label: "Close Others",
+        hint: otherTitles.length ? `${otherTitles.length}` : "",
+        disabled: otherTitles.length === 0,
+        onClick: () => closeImshowList(otherTitles),
+      },
+      {
+        label: "Close Left",
+        hint: leftTitles.length ? `${leftTitles.length}` : "",
+        disabled: leftTitles.length === 0,
+        onClick: () => closeImshowList(leftTitles),
+      },
+      {
+        label: "Close Right",
+        hint: rightTitles.length ? `${rightTitles.length}` : "",
+        disabled: rightTitles.length === 0,
+        onClick: () => closeImshowList(rightTitles),
+      },
+      { sep: true },
+      {
+        label: "Close All Images",
+        hint: `${imshowOrder.length}`,
+        danger: true,
+        disabled: imshowOrder.length === 0,
+        onClick: () => closeImshowList([...imshowOrder]),
+      },
+    ],
+    alignBottom
+  );
+}
+
+function openTaskbarImagesMenu(x, y) {
+  const items = [
+    { heading: `Open Images (${imshowOrder.length})` },
+    {
+      label: "Tile All Images",
+      disabled: imshowOrder.length < 2,
+      onClick: () => tileImshowWindows(),
+    },
+    {
+      label: "Close All Images",
+      danger: true,
+      disabled: imshowOrder.length === 0,
+      onClick: () => closeImshowList([...imshowOrder]),
+    },
+  ];
+  if (imshowOrder.length) {
+    items.push({ sep: true });
+    imshowOrder.forEach((t, i) => {
+      items.push({
+        label: `${i + 1}. ${t}`,
+        onClick: () => {
+          const ctrl = imshowWindows.get(t);
+          if (ctrl) wm.focus(ctrl.winId);
+        },
+      });
+    });
+  }
+  showPopMenu(x, y, items, true);
+}
+
+async function handleImshowCommand(ctx) {
+  const [title = "Preview", shmName, shape = "", matType = ""] = ctx.args;
+  if (!shmName || !vm) return { exitCode: 1 };
+  if (liveCameraStopping && title.startsWith("Live")) return 0;
+
+  const shmFile = await vm.shm.open(shmName);
+  const bytes = await shmFile.read();
+  if (typeof shmFile.close === "function") {
+    try { await shmFile.close(); } catch {}
+  }
+
+  if (shmName.startsWith("imshow_")) {
+    shmCleanupQueue.push(shmName);
+    if (shmCleanupQueue.length >= 24) {
+      const batch = shmCleanupQueue.splice(0, 20);
+      vm.exec("rm", ["-f", ...batch.map((n) => `/dev/shm/${n}`)], { user: "root" }).catch(() => {});
+    }
+  }
+
+  const mime = sniffImageMime(bytes);
+  await showImshowWindow({ title, bytes, mime, shape, matType });
+  return 0;
+}
+
+async function showImshowWindow({ title, bytes, mime, shape, matType }) {
+  const blob = new Blob([bytes], { type: mime });
+  const bitmap = await createImageBitmap(blob);
+  const imgW = bitmap.width;
+  const imgH = bitmap.height;
+  const kb = (bytes.length / 1024).toFixed(1);
+  const cleanType = (matType || "").replace(/\s*·\s*/g, ", ");
+  const metaParts = [`${imgW}x${imgH}`];
+  if (shape) metaParts.push(shape);
+  if (cleanType) metaParts.push(cleanType);
+  metaParts.push(`${kb} KB`);
+  const defaultMeta = metaParts.join(", ");
+  const isLiveWindow = title.startsWith("Live, ") || title.startsWith("Live ");
+
+  let ctrl = imshowWindows.get(title);
+  if (!ctrl) {
+    const winId = `imshow:${title}`;
+    const stage = document.createElement("div");
+    stage.className = "imshow-stage";
+
+    const canvas = document.createElement("canvas");
+    canvas.className = "imshow-canvas";
+    stage.appendChild(canvas);
+
+    const footer = document.createElement("div");
+    const infoEl = document.createElement("span");
+    infoEl.style.cssText =
+      "font-family:var(--font-mono);font-size:11.2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+    infoEl.textContent = defaultMeta;
+
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;align-items:center;gap:5px;flex:none;";
+
+    if (isLiveWindow) {
+      const btnStop = document.createElement("button");
+      btnStop.className = "btn sm";
+      btnStop.textContent = "■ Stop";
+      btnStop.title = "Stop live /dev/video0 stream";
+      btnStop.addEventListener("click", () => stopLiveCamera());
+      actions.appendChild(btnStop);
+    }
+
+    const btnZoom = document.createElement("button");
+    btnZoom.className = "btn sm";
+    btnZoom.textContent = "100%";
+    btnZoom.title = "Toggle Fit / Actual 1:1 size";
+
+    const btnSave = document.createElement("button");
+    btnSave.className = "btn sm";
+    btnSave.textContent = "Save";
+
+    const btnMore = document.createElement("button");
+    btnMore.className = "btn sm";
+    btnMore.textContent = "⋯";
+    btnMore.title = "Window actions: Tile / Close Others / Close Left / Close Right / Close All";
+    btnMore.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const r = btnMore.getBoundingClientRect();
+      openImshowContextMenu(title, r.right - 196, r.top, true);
+    });
+
+    actions.appendChild(btnZoom);
+    actions.appendChild(btnSave);
+    actions.appendChild(btnMore);
+    footer.appendChild(infoEl);
+    footer.appendChild(actions);
+
+    const desktopRect = wm.getStageRect();
+    const maxW = Math.min(640, Math.round(desktopRect.w * 0.46));
+    const maxH = Math.min(520, Math.round(desktopRect.h * 0.66));
+    const scale = Math.min(1, (maxW - 24) / Math.max(1, imgW), (maxH - 96) / Math.max(1, imgH));
+    const winW = Math.max(380, Math.round(imgW * scale) + 28);
+    const winH = Math.max(300, Math.round(imgH * scale) + 96);
+    const existingCount = imshowOrder.length;
+    const initX = Math.max(
+      20,
+      Math.min(desktopRect.w - winW - 24, Math.round(desktopRect.w * 0.48) + (existingCount % 5) * 28)
+    );
+    const initY = Math.max(20, Math.min(desktopRect.h - winH - 24, 44 + (existingCount % 5) * 28));
+
+    ctrl = {
+      title,
+      winId,
+      canvas,
+      ctx: canvas.getContext("2d", { willReadFrequently: true }),
+      infoEl,
+      defaultMeta,
+      lastBlob: blob,
+      actualSize: false,
+      hovering: false,
+    };
+
+    btnZoom.addEventListener("click", () => {
+      ctrl.actualSize = !ctrl.actualSize;
+      canvas.classList.toggle("actual-size", ctrl.actualSize);
+      btnZoom.textContent = ctrl.actualSize ? "Fit" : "100%";
+    });
+
+    btnSave.addEventListener("click", () => {
+      const url = URL.createObjectURL(ctrl.lastBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      const ext = mime === "image/jpeg" ? "jpg" : "png";
+      a.download = `${title.toLowerCase().replace(/[^a-z0-9]+/g, "_") || "evision"}.${ext}`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    });
+
+    canvas.addEventListener("mousemove", (e) => {
+      ctrl.hovering = true;
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const px = Math.max(0, Math.min(canvas.width - 1, Math.floor(((e.clientX - rect.left) / rect.width) * canvas.width)));
+      const py = Math.max(0, Math.min(canvas.height - 1, Math.floor(((e.clientY - rect.top) / rect.height) * canvas.height)));
+      try {
+        const d = ctrl.ctx.getImageData(px, py, 1, 1).data;
+        ctrl.infoEl.textContent = `(${px}, ${py}), RGB(${d[0]}, ${d[1]}, ${d[2]})`;
+      } catch {}
+    });
+    canvas.addEventListener("mouseleave", () => {
+      ctrl.hovering = false;
+      ctrl.infoEl.textContent = ctrl.defaultMeta;
+    });
+
+    ctrl.winRec = wm.createWindow({
+      id: winId,
+      title: title,
+      shortTitle: title.replace(/^Live,\s*/, ""),
+      icon: ICONS.image,
+      closable: true,
+      x: initX,
+      y: initY,
+      w: winW,
+      h: winH,
+      minW: 300,
+      minH: 230,
+      contentEl: stage,
+      footerEl: footer,
+      onClose: () => {
+        imshowWindows.delete(title);
+        const pos = imshowOrder.indexOf(title);
+        if (pos !== -1) imshowOrder.splice(pos, 1);
+        syncImshowTaskbarBadge();
+        if (isLiveWindow) stopLiveCamera();
+      },
+    });
+
+    // Right-click on titlebar OR taskbar chip opens the batch management menu!
+    const titlebar = ctrl.winRec.el.querySelector(".win-titlebar");
+    titlebar?.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openImshowContextMenu(title, e.clientX, e.clientY, false);
+    });
+    ctrl.winRec.tbBtn.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openImshowContextMenu(title, e.clientX, e.clientY, true);
+    });
+
+    imshowWindows.set(title, ctrl);
+    imshowOrder.push(title);
+    syncImshowTaskbarBadge();
+  } else {
+    ctrl.defaultMeta = defaultMeta;
+    ctrl.lastBlob = blob;
+    if (!ctrl.hovering) ctrl.infoEl.textContent = defaultMeta;
+    if (!isLiveWindow) {
+      const isRangeActive = document.activeElement?.tagName === "INPUT" && document.activeElement?.type === "range";
+      if (!wm.isMobile() || !isRangeActive) {
+        wm.focus(ctrl.winId);
+      }
+    }
+  }
+
+  if (ctrl.canvas.width !== imgW || ctrl.canvas.height !== imgH) {
+    ctrl.canvas.width = imgW;
+    ctrl.canvas.height = imgH;
+  }
+  ctrl.ctx.drawImage(bitmap, 0, 0);
+  bitmap.close?.();
+}
+
+// ==========================================================================
+// 3. Interactive .livemd Notebook Window (KDE Settings-Style 2-Pane)
+// ==========================================================================
+function openTutorialWindow() {
+  if (wm.windows.has("tutorial")) {
+    wm.focus("tutorial");
+    return;
+  }
+
+  const layout = document.createElement("div");
+  layout.className = "tutorial-layout";
+
+  const sidebar = document.createElement("aside");
+  sidebar.className = "tutorial-sidebar";
+  tutorialSidebarEl = sidebar;
+
+  const content = document.createElement("article");
+  content.className = "tutorial-content md-body";
+  tutorialBodyEl = content;
+
+  let lastSec = null;
+  for (const nb of NOTEBOOKS) {
+    if (nb.section !== lastSec) {
+      lastSec = nb.section;
+      const secEl = document.createElement("div");
+      secEl.className = "sidebar-section";
+      secEl.textContent = nb.section;
+      sidebar.appendChild(secEl);
+    }
+    const btn = document.createElement("button");
+    btn.className = "chapter-item" + (nb.id === currentNotebookId ? " active" : "");
+    btn.dataset.notebookId = nb.id;
+    btn.innerHTML = `<span class="chapter-num">${nb.num}</span><span>${nb.shortTitle}</span>`;
+    btn.addEventListener("click", () => selectNotebook(nb.id, sidebar));
+    sidebar.appendChild(btn);
+  }
+
+  layout.appendChild(sidebar);
+  layout.appendChild(content);
+
+  const footer = document.createElement("div");
+  tutorialTimingEl = document.createElement("span");
+  tutorialTimingEl.textContent = "";
+
+  const fBtns = document.createElement("div");
+  fBtns.style.cssText = "display:flex;align-items:center;gap:6px;";
+
+  const btnReset = document.createElement("button");
+  btnReset.className = "btn sm";
+  btnReset.textContent = "↺ Reset State";
+  btnReset.title = "Clear Elixir variable bindings";
+  btnReset.addEventListener("click", () => resetBeamBindings());
+
+  const btnOpenPg = document.createElement("button");
+  btnOpenPg.className = "btn sm";
+  btnOpenPg.textContent = "Open Playground";
+  btnOpenPg.addEventListener("click", () => openPlaygroundWindow());
+
+  const btnOpenLb = document.createElement("button");
+  btnOpenLb.className = "btn sm";
+  btnOpenLb.textContent = "Open in Livebook";
+  btnOpenLb.title = "Open this notebook in full Livebook";
+  btnOpenLb.addEventListener("click", () => {
+    const nb = NOTEBOOKS.find((n) => n.id === currentNotebookId);
+    const fname = nb?.file?.split("/").pop();
+    const targetPath =
+      fname && fname.endsWith(".livemd")
+        ? `/open?path=${encodeURIComponent(`/workspace/notebooks/${fname}`)}`
+        : LIVEBOOK_QUICKSTART_ROUTE;
+    openLivebookWindow(targetPath);
+  });
+
+  fBtns.appendChild(btnReset);
+  fBtns.appendChild(btnOpenPg);
+  fBtns.appendChild(btnOpenLb);
+  footer.appendChild(tutorialTimingEl);
+  footer.appendChild(fBtns);
+
+  wm.createWindow({
+    id: "tutorial",
+    title: "Evision Notebooks",
+    shortTitle: "Notebooks",
+    icon: ICONS.book,
+    closable: true,
+    w: 740,
+    h: 590,
+    minW: 440,
+    minH: 320,
+    contentEl: layout,
+    footerEl: footer,
+  });
+
+  renderCurrentNotebook();
+}
+
+function selectNotebook(notebookId, sidebarEl) {
+  currentNotebookId = notebookId;
+  sidebarEl.querySelectorAll(".chapter-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.notebookId === notebookId);
+  });
+  renderCurrentNotebook();
+}
+
+async function fetchNotebookSource(nb) {
+  if (notebookCache.has(nb.file)) return notebookCache.get(nb.file);
+  const resp = await fetch(nb.file);
+  if (!resp.ok) throw new Error(`Failed to load ${nb.file} (HTTP ${resp.status})`);
+  const txt = await resp.text();
+  notebookCache.set(nb.file, txt);
+  return txt;
+}
+
+function replaceWidgetMarker(container, markerName, el) {
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_COMMENT);
+  while (walker.nextNode()) {
+    if (walker.currentNode.nodeValue.trim() === `WIDGET:${markerName}`) {
+      walker.currentNode.parentNode.replaceChild(el, walker.currentNode);
+      return true;
+    }
+  }
+  container.appendChild(el);
+  return false;
+}
+
+async function renderCurrentNotebook() {
+  if (!tutorialBodyEl) return;
+  camWidgetRefs = null;
+  const nb = NOTEBOOKS.find((n) => n.id === currentNotebookId) || NOTEBOOKS[0];
+
+  tutorialBodyEl.innerHTML = `<p class="lead">Loading ${escapeHtml(nb.file)}…</p>`;
+  let rawText;
+  try {
+    rawText = await fetchNotebookSource(nb);
+  } catch (e) {
+    tutorialBodyEl.innerHTML = `<p style="color:var(--red);">${escapeHtml(e.message)}</p>`;
+    return;
+  }
+
+  const parsed = parseLivemd(rawText, nb);
+  tutorialBodyEl.innerHTML = "";
+
+  // Header
+  const headerWrap = document.createElement("div");
+  if (nb.hero) {
+    headerWrap.innerHTML = `
+      <div class="hero-card">
+        <img class="hero-logo" src="/evision-logo.png" alt="Evision" />
+        <div>
+          <h1>${escapeHtml(parsed.title)}</h1>
+          <p>${escapeHtml(nb.lead)}</p>
+        </div>
+      </div>`;
+  } else {
+    const badge = nb.official
+      ? `<span class="step-pill done" style="margin-bottom:6px;">Official .livemd, ${parsed.totalSteps} steps</span>`
+      : `<span class="step-pill" style="margin-bottom:6px;">${parsed.totalSteps} steps</span>`;
+    headerWrap.innerHTML = `${badge}<h1>${escapeHtml(parsed.title)}</h1><p class="lead">${escapeHtml(nb.lead)}</p>`;
+  }
+  tutorialBodyEl.appendChild(headerWrap);
+
+  // Track executable Elixir cells in order for "Run Up To Here"
+  const stepCells = [];
+
+  for (const blk of parsed.blocks) {
+    if (blk.kind === "md") {
+      const sec = document.createElement("div");
+      sec.innerHTML = renderMarkdownWithMath(blk.text);
+      tutorialBodyEl.appendChild(sec);
+    } else if (blk.kind === "setup") {
+      const det = document.createElement("details");
+      det.className = "livemd-setup";
+      let hlCode = escapeHtml(blk.raw);
+      if (window.hljs) {
+        try {
+          hlCode = window.hljs.highlight(blk.raw, { language: "elixir" }).value;
+        } catch {}
+      }
+      det.innerHTML =
+        `<summary>Preloaded dependencies (${escapeHtml(blk.deps.join(", "))}), click to view Mix.install</summary>` +
+        `<pre><code class="hljs language-elixir">${hlCode}</code></pre>`;
+      tutorialBodyEl.appendChild(det);
+    } else if (blk.kind === "cell") {
+      const card = document.createElement("div");
+      card.className = "code-card";
+
+      const bar = document.createElement("div");
+      bar.className = "code-card-bar";
+
+      const leftInfo = document.createElement("span");
+      leftInfo.className = "step-badge";
+      const stepPill = document.createElement("span");
+      stepPill.className = "step-pill";
+      stepPill.textContent = `Step ${blk.step}`;
+      const langLbl = document.createElement("span");
+      langLbl.className = "code-card-lang";
+      langLbl.textContent = blk.lang === "elixir" ? "elixir" : "bash";
+      leftInfo.appendChild(stepPill);
+      leftInfo.appendChild(langLbl);
+
+      const actions = document.createElement("div");
+      actions.className = "code-card-actions";
+
+      const outBox = document.createElement("div");
+      outBox.className = "cell-out";
+      outBox.style.display = "none";
+
+      const cellRecord = {
+        step: blk.step,
+        lang: blk.lang,
+        code: blk.code,
+        defaultTitle: blk.defaultTitle,
+        stepPill,
+        outBox,
+      };
+      if (blk.lang === "elixir") stepCells.push(cellRecord);
+
+      if (blk.lang === "elixir") {
+        const btnRun = document.createElement("button");
+        btnRun.className = "btn primary sm";
+        btnRun.textContent = "▶ Run";
+        btnRun.title = `Run Step ${blk.step}`;
+        btnRun.addEventListener("click", () => runSingleNotebookCell(cellRecord));
+
+        actions.appendChild(btnRun);
+
+        if (blk.step > 1) {
+          const btnUpTo = document.createElement("button");
+          btnUpTo.className = "btn sm";
+          btnUpTo.textContent = "▶▶ Run 1.." + blk.step;
+          btnUpTo.title = `Run Steps 1 through ${blk.step} sequentially`;
+          btnUpTo.addEventListener("click", () => runNotebookCellsUpTo(stepCells, blk.step));
+          actions.appendChild(btnUpTo);
+        }
+
+        const btnPg = document.createElement("button");
+        btnPg.className = "btn sm";
+        btnPg.textContent = "↗ Playground";
+        btnPg.addEventListener("click", () => openPlaygroundWindow(blk.code, blk.defaultTitle));
+        actions.appendChild(btnPg);
+      } else {
+        const btnTerm = document.createElement("button");
+        btnTerm.className = "btn primary sm";
+        btnTerm.textContent = "▸ Terminal";
+        btnTerm.addEventListener("click", () => runBashInTerminal(blk.code));
+        actions.appendChild(btnTerm);
+      }
+
+      const btnCopy = document.createElement("button");
+      btnCopy.className = "btn subtle sm";
+      btnCopy.textContent = "Copy";
+      btnCopy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(blk.code);
+          btnCopy.textContent = "Copied!";
+          setTimeout(() => (btnCopy.textContent = "Copy"), 1100);
+        } catch {}
+      });
+      actions.appendChild(btnCopy);
+
+      bar.appendChild(leftInfo);
+      bar.appendChild(actions);
+
+      const pre = document.createElement("pre");
+      const codeEl = document.createElement("code");
+      if (window.hljs) {
+        try {
+          const hlLang = blk.lang === "sh" ? "bash" : blk.lang;
+          codeEl.innerHTML = window.hljs.highlight(blk.code, { language: hlLang }).value;
+          codeEl.className = `hljs language-${hlLang}`;
+        } catch {
+          codeEl.textContent = blk.code;
+        }
+      } else {
+        codeEl.textContent = blk.code;
+      }
+      pre.appendChild(codeEl);
+
+      card.appendChild(bar);
+      card.appendChild(pre);
+      card.appendChild(outBox);
+      tutorialBodyEl.appendChild(card);
+    }
+  }
+
+  mountTutorialWidgets(tutorialBodyEl, nb);
+  tutorialBodyEl.scrollTop = 0;
+}
+
+async function runSingleNotebookCell(cell) {
+  liveCameraStopping = false;
+  syncPlaygroundCode(cell.code, cell.defaultTitle);
+  cell.outBox.style.display = "block";
+  cell.outBox.classList.remove("err");
+  cell.outBox.textContent = "Running…";
+
+  const res = await evalInBeam(cell.code, cell.defaultTitle);
+  if (!res) {
+    cell.outBox.textContent = "VM is still booting, please wait a second.";
+    return false;
+  }
+
+  if (res.ok) {
+    cell.stepPill.classList.add("done");
+    cell.stepPill.textContent = `✓ Step ${cell.step}`;
+    const lines = [];
+    if (res.stdout?.trim()) lines.push(res.stdout.trimEnd());
+    lines.push("=> " + res.value);
+    cell.outBox.classList.remove("err");
+    cell.outBox.innerHTML =
+      `<div class="cell-out-meta"><span>${res.has_image ? "Displayed in imshow window" : "Evaluated"}</span><span>${res.elapsed_ms} ms</span></div>` +
+      escapeHtml(lines.join("\n"));
+    return true;
+  } else {
+    cell.outBox.classList.add("err");
+    cell.outBox.innerHTML =
+      `<div class="cell-out-meta"><span>Error</span><span>${res.elapsed_ms} ms</span></div>` +
+      escapeHtml((res.stdout ? res.stdout + "\n" : "") + res.error);
+    return false;
+  }
+}
+
+async function runNotebookCellsUpTo(stepCells, targetStep) {
+  for (const cell of stepCells) {
+    if (cell.step > targetStep) break;
+    const ok = await runSingleNotebookCell(cell);
+    if (!ok) break;
+  }
+}
+
+function mountTutorialWidgets(container, nb) {
+  if (nb.widget === "camera-source") {
+    const widget = document.createElement("div");
+    widget.className = "interactive-widget";
+    widget.innerHTML = `
+      <div class="widget-title">
+        <span>V4L2 Video Input Source (/dev/video0)</span>
+        <button class="btn sm" id="cam-btn-stop" disabled>■ Stop Stream</button>
+      </div>
+      <div class="cam-source-bar">
+        <button class="btn sm" data-cam-mode="studio">Test Scene</button>
+        <button class="btn sm" data-cam-mode="webcam">Webcam</button>
+        <button class="btn sm" data-cam-mode="video">Video File</button>
+        <button class="btn sm" data-cam-mode="screen">Screen Capture</button>
+        <input type="file" id="cam-video-input" accept="video/*" style="display:none" />
+      </div>
+      <div class="cam-status-line">
+        <span id="cam-status-text">V4L2 /dev/video0, idle</span>
+      </div>
+    `;
+    replaceWidgetMarker(container, "camera-source", widget);
+
+    const statusEl = widget.querySelector("#cam-status-text");
+    const stopBtn = widget.querySelector("#cam-btn-stop");
+    const videoInput = widget.querySelector("#cam-video-input");
+    const modeBtns = [...widget.querySelectorAll("[data-cam-mode]")];
+
+    camWidgetRefs = { statusEl, stopBtn, modeBtns, grid: null };
+    syncCameraUI({
+      mode: cameraHub.mode,
+      statusText: cameraHub.statusText,
+      streaming: cameraHub.streaming,
+      format: cameraHub.streamFormat,
+    });
+
+    stopBtn.addEventListener("click", () => stopLiveCamera());
+    widget.querySelector('[data-cam-mode="studio"]').addEventListener("click", () => cameraHub.useStudio());
+    widget.querySelector('[data-cam-mode="webcam"]').addEventListener("click", async () => {
+      try { await cameraHub.useWebcam(); } catch (e) { statusEl.textContent = `Webcam error: ${e.message}`; }
+    });
+    widget.querySelector('[data-cam-mode="screen"]').addEventListener("click", async () => {
+      try { await cameraHub.useScreenShare(); } catch (e) { statusEl.textContent = `Screen share error: ${e.message}`; }
+    });
+    widget.querySelector('[data-cam-mode="video"]').addEventListener("click", () => videoInput.click());
+    videoInput.addEventListener("change", async () => {
+      const f = videoInput.files?.[0];
+      if (!f) return;
+      try { await cameraHub.useVideoFile(f); } catch (e) { statusEl.textContent = `Video error: ${e.message}`; }
+    });
+  }
+
+  if (nb.widget === "canny-sliders") {
+    const slWidget = document.createElement("div");
+    slWidget.className = "interactive-widget";
+    slWidget.innerHTML = `
+      <div class="widget-title">
+        <span>Gaussian & Canny Parameter Explorer</span>
+        <button class="btn primary sm" id="w-canny-run">▶ Run</button>
+      </div>
+      <div class="slider-row">
+        <label>Blur kernel</label>
+        <input type="range" id="w-sl-blur" min="1" max="15" step="2" value="5" />
+        <span class="val" id="w-val-blur">5</span>
+      </div>
+      <div class="slider-row">
+        <label>Threshold 1</label>
+        <input type="range" id="w-sl-t1" min="10" max="200" step="5" value="60" />
+        <span class="val" id="w-val-t1">60</span>
+      </div>
+      <div class="slider-row">
+        <label>Threshold 2</label>
+        <input type="range" id="w-sl-t2" min="40" max="300" step="5" value="160" />
+        <span class="val" id="w-val-t2">160</span>
+      </div>
+    `;
+    replaceWidgetMarker(container, "canny-sliders", slWidget);
+
+    const buildCode = () => {
+      const blur = Number(slWidget.querySelector("#w-sl-blur").value);
+      const t1 = Number(slWidget.querySelector("#w-sl-t1").value);
+      const t2 = Number(slWidget.querySelector("#w-sl-t2").value);
+      slWidget.querySelector("#w-val-blur").textContent = String(blur);
+      slWidget.querySelector("#w-val-t1").textContent = String(t1);
+      slWidget.querySelector("#w-val-t2").textContent = String(t2);
+      return (
+        `img = Evision.imread("/opt/evision/samples/dnn_detection_test.jpg")\n` +
+        `gray = Evision.cvtColor(img, Evision.Constant.cv_COLOR_BGR2GRAY())\n` +
+        `blurred = Evision.gaussianBlur(gray, {${blur}, ${blur}}, 1.4)\n` +
+        `Evision.canny(blurred, ${t1}, ${t2}) |> imshow("Canny Edges")`
+      );
+    };
+
+    let debounce = null;
+    const triggerRun = () => {
+      const code = buildCode();
+      syncPlaygroundCode(code, "Canny Edges");
+      evalInBeam(code, "Canny Edges");
+    };
+
+    slWidget.querySelector("#w-canny-run").addEventListener("click", triggerRun);
+    for (const sel of ["#w-sl-blur", "#w-sl-t1", "#w-sl-t2"]) {
+      slWidget.querySelector(sel).addEventListener("input", () => {
+        buildCode();
+        clearTimeout(debounce);
+        debounce = setTimeout(triggerRun, 60);
+      });
+    }
+  }
+
+  if (nb.widget === "yunet-photo") {
+    const widget = document.createElement("div");
+    widget.className = "interactive-widget";
+    widget.innerHTML = `
+      <div class="widget-title">
+        <span>Run YuNet ONNX on a Local Photo (/dev/shm)</span>
+      </div>
+      <div class="upload-drop">
+        <input type="file" id="w-yunet-file" accept="image/*" style="font-size:12px;max-width:260px;" />
+        <button class="btn primary sm" id="w-yunet-run" disabled>▶ Detect Faces</button>
+      </div>
+      <div id="w-yunet-hint" style="font-size:11.5px;color:var(--muted);">
+        Image bytes stay 100% local in guest RAM (/dev/shm). Draws bounding boxes & 5 facial landmarks.
+      </div>
+    `;
+    replaceWidgetMarker(container, "yunet-photo", widget);
+
+    let fileBytes = null;
+    let fileSeq = 0;
+    const fileInput = widget.querySelector("#w-yunet-file");
+    const runBtn = widget.querySelector("#w-yunet-run");
+    const hint = widget.querySelector("#w-yunet-hint");
+
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      fileBytes = new Uint8Array(await file.arrayBuffer());
+      runBtn.disabled = false;
+      hint.textContent = `Loaded ${file.name} (${(fileBytes.length / 1024).toFixed(1)} KB), ready to detect.`;
+    });
+
+    runBtn.addEventListener("click", async () => {
+      if (!vm || !fileBytes) return;
+      const name = `yunet_in_${Date.now()}_${++fileSeq}.bin`;
+      const f = await vm.shm.create(name, fileBytes.length);
+      await f.write(0, fileBytes);
+      if (typeof f.close === "function") {
+        try { await f.close(); } catch {}
+      }
+      const code =
+        `model = "/workspace/yunet.onnx"\n` +
+        `url = "https://github.com/opencv/opencv_zoo/raw/fd2da740ebc6d0fe489d86cb55133148978cd82e/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"\n` +
+        `unless File.exists?(model), do: {_, 0} = System.cmd("curl", ["-fsSL", url, "-o", model])\n\n` +
+        `img = Evision.imread("/dev/shm/${name}")\n` +
+        `{h, w, _} = img.shape\n` +
+        `img = if w > 960, do: Evision.resize(img, {960, round(h * 960 / w)}), else: img\n` +
+        `{ih, iw, _} = img.shape\n\n` +
+        `detector = Evision.FaceDetectorYN.create(model, "", {iw, ih}, score_threshold: 0.65)\n` +
+        `{_, faces} = Evision.FaceDetectorYN.detect(detector, img)\n` +
+        `vis = case faces do\n` +
+        `  %Evision.Mat{shape: {n, 15}} when n > 0 ->\n` +
+        `    IO.puts("Detected #{n} face(s)")\n` +
+        `    faces |> Evision.Mat.to_nx() |> Nx.to_list()\n` +
+        `    |> Enum.reduce(img, fn [x, y, bw, bh, re_x, re_y, le_x, le_y, n_x, n_y, rm_x, rm_y, lm_x, lm_y, score], acc ->\n` +
+        `      acc\n` +
+        `      |> Evision.rectangle({round(x), round(y)}, {round(x + bw), round(y + bh)}, {74, 222, 128}, thickness: 2)\n` +
+        `      |> Evision.circle({round(re_x), round(re_y)}, 3, {56, 189, 248}, thickness: -1)\n` +
+        `      |> Evision.circle({round(le_x), round(le_y)}, 3, {56, 189, 248}, thickness: -1)\n` +
+        `      |> Evision.circle({round(n_x), round(n_y)}, 3, {250, 204, 21}, thickness: -1)\n` +
+        `      |> Evision.circle({round(rm_x), round(rm_y)}, 3, {244, 114, 182}, thickness: -1)\n` +
+        `      |> Evision.circle({round(lm_x), round(lm_y)}, 3, {244, 114, 182}, thickness: -1)\n` +
+        `      |> Evision.putText("#{Float.round(score * 100, 1)}%", {round(x), max(16, round(y) - 6)},\n` +
+        `          Evision.Constant.cv_FONT_HERSHEY_SIMPLEX(), 0.52, {74, 222, 128}, thickness: 2)\n` +
+        `    end)\n` +
+        `  _ ->\n` +
+        `    IO.puts("No faces detected above threshold 0.65")\n` +
+        `    img\n` +
+        `end\n` +
+        `vis |> imshow("YuNet Face Detection")`;
+      syncPlaygroundCode(code, "YuNet Face Detection");
+      evalInBeam(code, "YuNet Face Detection");
+    });
+  }
+}
+
+// ==========================================================================
+// 4. Playground Window (Syntax-Highlighted Elixir Editor + Persistent BEAM)
+// ==========================================================================
+function updatePlaygroundHighlight() {
+  if (!pgEditor || !pgHighlightCode || !pgGutter) return;
+  const src = pgEditor.value;
+  const renderSrc = src.endsWith("\n") ? src + " " : src;
+
+  if (window.hljs) {
+    try {
+      pgHighlightCode.innerHTML = window.hljs.highlight(renderSrc, { language: "elixir" }).value;
+    } catch {
+      pgHighlightCode.innerHTML = escapeHtml(renderSrc);
+    }
+  } else {
+    pgHighlightCode.innerHTML = escapeHtml(renderSrc);
+  }
+
+  const lineCount = src.split("\n").length;
+  let nums = "";
+  for (let i = 1; i <= lineCount; i++) {
+    nums += i + (i < lineCount ? "\n" : "");
+  }
+  pgGutter.textContent = nums;
+  syncPlaygroundScroll();
+}
+
+function syncPlaygroundScroll() {
+  if (!pgEditor) return;
+  if (pgHighlightPre) {
+    pgHighlightPre.scrollTop = pgEditor.scrollTop;
+    pgHighlightPre.scrollLeft = pgEditor.scrollLeft;
+  }
+  if (pgGutter) {
+    pgGutter.scrollTop = pgEditor.scrollTop;
+  }
+}
+
+function syncPlaygroundCode(code, defaultTitle = "Preview") {
+  pgDefaultTitle = defaultTitle;
+  if (pgEditor) {
+    pgEditor.value = code;
+    updatePlaygroundHighlight();
+  }
+}
+
+function logPlayground(text, isErr = false) {
+  if (!pgConsole) return;
+  pgConsole.textContent = text;
+  pgConsole.classList.toggle("err", isErr);
+}
+
+function openPlaygroundWindow(initialCode = null, defaultTitle = "Preview") {
+  if (initialCode != null) pgDefaultTitle = defaultTitle;
+  if (wm.windows.has("playground")) {
+    if (initialCode != null && pgEditor) {
+      pgEditor.value = initialCode;
+      updatePlaygroundHighlight();
+    }
+    wm.focus("playground");
+    return;
+  }
+
+  const wrap = document.createElement("div");
+  wrap.className = "pg-body";
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "pg-toolbar";
+
+  const leftGrp = document.createElement("div");
+  leftGrp.style.cssText = "display:flex;align-items:center;gap:6px;";
+
+  pgRunBtn = document.createElement("button");
+  pgRunBtn.className = "btn primary sm";
+  pgRunBtn.textContent = "▶ Run (⌘/Ctrl+Enter)";
+  pgRunBtn.disabled = !daemonWriter;
+
+  const btnReset = document.createElement("button");
+  btnReset.className = "btn sm";
+  btnReset.textContent = "↺ Reset";
+  btnReset.addEventListener("click", () => resetBeamBindings());
+
+  leftGrp.appendChild(pgRunBtn);
+  leftGrp.appendChild(btnReset);
+
+  pgTimingEl = document.createElement("span");
+  pgTimingEl.style.cssText = "font-family:var(--font-mono);font-size:11.5px;color:var(--muted);";
+  pgTimingEl.textContent = metrics.lastEvalMs != null ? `${metrics.lastEvalMs} ms` : "";
+
+  toolbar.appendChild(leftGrp);
+  toolbar.appendChild(pgTimingEl);
+
+  const editorWrap = document.createElement("div");
+  editorWrap.className = "pg-editor-wrap";
+
+  pgGutter = document.createElement("div");
+  pgGutter.className = "pg-gutter";
+  pgGutter.setAttribute("aria-hidden", "true");
+
+  const codeStage = document.createElement("div");
+  codeStage.className = "pg-code-stage";
+
+  pgHighlightPre = document.createElement("pre");
+  pgHighlightPre.className = "pg-highlight";
+  pgHighlightPre.setAttribute("aria-hidden", "true");
+  pgHighlightCode = document.createElement("code");
+  pgHighlightCode.className = "hljs language-elixir";
+  pgHighlightPre.appendChild(pgHighlightCode);
+
+  pgEditor = document.createElement("textarea");
+  pgEditor.className = "pg-editor";
+  pgEditor.wrap = "off";
+  pgEditor.setAttribute("wrap", "off");
+  pgEditor.spellcheck = false;
+  pgEditor.autocapitalize = "off";
+  pgEditor.autocomplete = "off";
+  pgEditor.setAttribute("autocorrect", "off");
+  pgEditor.value =
+    initialCode ||
+    `img = Evision.imread("/opt/evision/samples/dnn_detection_test.jpg")\n` +
+      `gray = Evision.cvtColor(img, Evision.Constant.cv_COLOR_BGR2GRAY())\n` +
+      `edges = Evision.canny(Evision.gaussianBlur(gray, {5, 5}, 1.4), 60, 160)\n` +
+      `edges |> imshow("Canny Edges")`;
+
+  codeStage.appendChild(pgHighlightPre);
+  codeStage.appendChild(pgEditor);
+  editorWrap.appendChild(pgGutter);
+  editorWrap.appendChild(codeStage);
+
+  pgConsole = document.createElement("pre");
+  pgConsole.className = "pg-console";
+  pgConsole.textContent = daemonWriter ? "Ready." : "Starting...";
+
+  pgRunBtn.addEventListener("click", () => {
+    liveCameraStopping = false;
+    evalInBeam(pgEditor.value, pgDefaultTitle);
+  });
+  pgEditor.addEventListener("input", () => updatePlaygroundHighlight());
+  pgEditor.addEventListener("scroll", () => syncPlaygroundScroll());
+  pgEditor.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      liveCameraStopping = false;
+      evalInBeam(pgEditor.value, pgDefaultTitle);
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      const s = pgEditor.selectionStart;
+      const end = pgEditor.selectionEnd;
+      if (e.shiftKey) {
+        const lineStart = pgEditor.value.lastIndexOf("\n", s - 1) + 1;
+        const prefix = pgEditor.value.slice(lineStart, lineStart + 2);
+        const remove = prefix === "  " ? 2 : prefix.startsWith(" ") ? 1 : 0;
+        if (remove > 0) {
+          pgEditor.value = pgEditor.value.slice(0, lineStart) + pgEditor.value.slice(lineStart + remove);
+          pgEditor.selectionStart = Math.max(lineStart, s - remove);
+          pgEditor.selectionEnd = Math.max(lineStart, end - remove);
+          updatePlaygroundHighlight();
+        }
+      } else {
+        pgEditor.value = pgEditor.value.slice(0, s) + "  " + pgEditor.value.slice(end);
+        pgEditor.selectionStart = pgEditor.selectionEnd = s + 2;
+        updatePlaygroundHighlight();
+      }
+    } else if (e.key === "Enter") {
+      const s = pgEditor.selectionStart;
+      const end = pgEditor.selectionEnd;
+      const lineStart = pgEditor.value.lastIndexOf("\n", s - 1) + 1;
+      const curLine = pgEditor.value.slice(lineStart, s);
+      const indentMatch = curLine.match(/^[ \t]*/);
+      const extra = /\b(do|fn\b.*->)\s*$/.test(curLine.trimEnd()) ? "  " : "";
+      const indent = (indentMatch ? indentMatch[0] : "") + extra;
+      if (indent) {
+        e.preventDefault();
+        pgEditor.value = pgEditor.value.slice(0, s) + "\n" + indent + pgEditor.value.slice(end);
+        pgEditor.selectionStart = pgEditor.selectionEnd = s + 1 + indent.length;
+        updatePlaygroundHighlight();
+      }
+    }
+  });
+
+  wrap.appendChild(toolbar);
+  wrap.appendChild(editorWrap);
+  wrap.appendChild(pgConsole);
+
+  wm.createWindow({
+    id: "playground",
+    title: "Playground",
+    shortTitle: "Playground",
+    icon: ICONS.code,
+    closable: true,
+    w: 600,
+    h: 490,
+    minW: 360,
+    minH: 280,
+    contentEl: wrap,
+    onClose: () => {
+      pgEditor = null;
+      pgHighlightCode = null;
+      pgHighlightPre = null;
+      pgGutter = null;
+      pgConsole = null;
+      pgRunBtn = null;
+      pgTimingEl = null;
+    },
+  });
+
+  updatePlaygroundHighlight();
+}
+
+// ==========================================================================
+// 4.5. Livebook + Pythonx Desktop Window (Lazy EROFS + SW / WebSocket Bridge)
+// ==========================================================================
+const LIVEBOOK_QUICKSTART_PATH = "/workspace/evision_pythonx_quickstart.livemd";
+const LIVEBOOK_QUICKSTART_ROUTE = `/open?path=${encodeURIComponent(LIVEBOOK_QUICKSTART_PATH)}`;
+
+const LIVEBOOK_QUICKSTART = `# Evision and Pythonx Quickstart
+
+This Livebook runs locally inside your browser on WebAssembly Linux. \`Evision\` (OpenCV 5.1.0), \`Kino\`, and \`Pythonx\` (with bundled Python 3.13.5) are preloaded, so you can evaluate these cells immediately without waiting for \`Mix.install\`.
+
+More CV notebooks are available in \`/workspace/notebooks\`. All files saved under \`/workspace\` persist on your 4 GiB OPFS disk.
+
+## 1. Preloaded Evision, Nx, and Kino
+
+\`\`\`elixir
+{:ok, _} = Application.ensure_all_started(:evision)
+{:ok, _} = Application.ensure_all_started(:kino)
+
+img = Evision.imread("/opt/evision/samples/dnn_detection_test.jpg")
+gray = Evision.cvtColor(img, Evision.Constant.cv_COLOR_BGR2GRAY())
+edges = Evision.canny(Evision.gaussianBlur(gray, {5, 5}, 1.4), 60, 160)
+
+Kino.Layout.grid([img, edges], columns: 2)
+\`\`\`
+
+Returning an \`Evision.Mat\` directly also renders interactive Image, Raw, and Numerical tabs via \`Kino.Render\`.
+
+\`\`\`elixir
+Evision.imread("/opt/evision/samples/logo.png")
+|> Evision.resize({320, 320})
+\`\`\`
+
+## 2. Preloaded Pythonx with Python 3.13.5
+
+\`\`\`elixir
+{:ok, _} = Application.ensure_all_started(:pythonx)
+
+case Pythonx.init(
+       System.fetch_env!("PYTHONX_DL_PATH"),
+       System.fetch_env!("PYTHONX_HOME"),
+       System.fetch_env!("PYTHONX_EXECUTABLE")
+     ) do
+  :ok -> :initialized
+  {:error, _} -> :already_initialized
+end
+
+{result, _globals} =
+  Pythonx.eval(
+    """
+    import sys, math
+    {"python": sys.version.split()[0], "pi_squared": round(math.pi ** 2, 6)}
+    """,
+    %{}
+  )
+
+Pythonx.decode(result)
+\`\`\`
+
+## 3. Pass OpenCV Stats from Elixir to Python
+
+\`\`\`elixir
+img = Evision.imread("/opt/evision/samples/logo.png")
+{h, w, c} = img.shape
+mean_bgr = img |> Evision.Mat.to_nx(Nx.BinaryBackend) |> Nx.mean(axes: [0, 1]) |> Nx.to_flat_list()
+
+{summary, _} =
+  Pythonx.eval(
+    """
+    b, g, r = mean_bgr[:3]
+    luma = 0.114 * b + 0.587 * g + 0.299 * r
+    f"{w}x{h} ({c} ch), mean RGB=({r:.1f}, {g:.1f}, {b:.1f}), luma={luma:.1f}"
+    """,
+    %{"w" => w, "h" => h, "c" => c, "mean_bgr" => mean_bgr}
+  )
+
+Pythonx.decode(summary)
+\`\`\`
+`;
+
+function appendLivebookLog(line, isErr = false) {
+  const clean = String(line || "").replace(/\r/g, "").trimEnd();
+  if (!clean) return;
+  livebookLogLines.push(clean);
+  if (livebookLogLines.length > 80) livebookLogLines = livebookLogLines.slice(-80);
+  if (livebookRefs?.logEl) {
+    livebookRefs.logEl.textContent = livebookLogLines.join("\n");
+    livebookRefs.logEl.classList.toggle("err", isErr);
+    livebookRefs.logEl.scrollTop = livebookRefs.logEl.scrollHeight;
+  }
+}
+
+function setLivebookStatus(text) {
+  if (livebookRefs?.statusEl) {
+    livebookRefs.statusEl.textContent = text;
+  }
+}
+
+function renderLivebookLoader(heading, subtitle, isErr = false) {
+  if (!livebookRefs?.stageEl) return;
+  livebookRefs.iframe = null;
+  livebookRefs.stageEl.innerHTML = `
+    <div class="lb-loader">
+      <h2>${escapeHtml(heading)}</h2>
+      <p>${escapeHtml(subtitle)}</p>
+      <pre class="lb-log${isErr ? " err" : ""}" id="lb-log-box"></pre>
+    </div>
+  `;
+  livebookRefs.logEl = livebookRefs.stageEl.querySelector("#lb-log-box");
+  if (livebookRefs.logEl) {
+    livebookRefs.logEl.textContent = livebookLogLines.join("\n");
+    livebookRefs.logEl.scrollTop = livebookRefs.logEl.scrollHeight;
+  }
+}
+
+function mountLivebookIframe(initialPath = LIVEBOOK_QUICKSTART_ROUTE) {
+  if (!livebookRefs?.stageEl || !livebookBridge) return;
+  livebookRefs.logEl = null;
+  livebookRefs.iframe = livebookBridge.mountIframe(livebookRefs.stageEl, initialPath);
+  if (livebookRefs.btnReload) livebookRefs.btnReload.disabled = false;
+  if (livebookRefs.btnHome) livebookRefs.btnHome.disabled = false;
+  if (livebookRefs.btnQuickstart) livebookRefs.btnQuickstart.disabled = false;
+  setLivebookStatus(livebookBootSec != null ? `Ready, ${livebookBootSec} s` : "Ready");
+}
+
+async function syncNotebooksToWorkspace() {
+  if (livebookNotebooksSynced || !vm) return;
+  const lines = [
+    "set -e",
+    "mkdir -p /workspace/notebooks /data/livebook_data /data/mix /data/hex /data/cache/pythonx",
+    `if [ ! -f ${LIVEBOOK_QUICKSTART_PATH} ] || ! grep -q "Kino.Layout.grid" ${LIVEBOOK_QUICKSTART_PATH}; then echo '${toBase64Utf8(LIVEBOOK_QUICKSTART)}' | base64 -d > ${LIVEBOOK_QUICKSTART_PATH}; fi`,
+  ];
+
+  for (const nb of NOTEBOOKS) {
+    try {
+      let raw = await fetchNotebookSource(nb);
+      const fname = nb.file.split("/").pop();
+      if (!fname || !fname.endsWith(".livemd")) continue;
+      // For hands-on desktop notebooks that use imshow/live_camera without Mix.install,
+      // prepend a tiny setup cell so they run cleanly when opened in standalone Livebook too.
+      if (!nb.official && !raw.includes("Mix.install") && !raw.includes("import Evision.Web")) {
+        raw = raw.replace(
+          /^(# [^\n]+\n)/,
+          `$1\n\`\`\`elixir\n{:ok, _} = Application.ensure_all_started(:evision)\n{:ok, _} = Application.ensure_all_started(:kino)\nimport Evision.Web\n\`\`\`\n`
+        );
+      }
+      lines.push(
+        `if [ ! -f "/workspace/notebooks/${fname}" ]; then echo '${toBase64Utf8(raw)}' | base64 -d > "/workspace/notebooks/${fname}"; fi`
+      );
+    } catch {}
+  }
+
+  await vm.exec("sh", ["-c", lines.join("\n")], { user: "root" });
+  livebookNotebooksSynced = true;
+}
+
+async function stopLivebookServer() {
+  if (livebookProc) {
+    try { livebookProc.kill?.(); } catch {}
+    livebookProc = null;
+  }
+  if (vm) {
+    try {
+      await vm.exec("sh", ["-c", "pkill -f '/opt/livebook/rel' 2>/dev/null || true"], { user: "root" });
+    } catch {}
+  }
+  livebookState = "idle";
+  livebookStartPromise = null;
+  livebookBootSec = null;
+}
+
+async function ensureLivebookStarted(targetRoute = LIVEBOOK_QUICKSTART_ROUTE) {
+  if (livebookState === "ready" && livebookBridge) {
+    mountLivebookIframe(targetRoute);
+    return;
+  }
+  if (livebookStartPromise) {
+    livebookPendingRoute = targetRoute;
+    return livebookStartPromise;
+  }
+  livebookPendingRoute = targetRoute;
+
+  livebookStartPromise = (async () => {
+    const t0 = performance.now();
+    livebookState = "starting";
+    livebookLogLines = [];
+
+    if (!vmReady || !vm) {
+      setLivebookStatus("Waiting for Linux VM...");
+      renderLivebookLoader("Waiting for Linux VM", "Livebook will start automatically once Linux finishes booting.");
+      appendLivebookLog("Waiting for guest Linux VM...");
+      for (let i = 0; i < 300 && !vmReady; i++) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      if (!vmReady || !vm) {
+        throw new Error("Linux VM did not finish booting.");
+      }
+    }
+
+    renderLivebookLoader(
+      "Starting Livebook",
+      "Mounting /opt/livebook lazily over HTTP Range and starting Livebook with preloaded Evision and Pythonx."
+    );
+
+    // 1. Lazily mount /dev/wdc -> /opt/livebook (zero bytes read until user opens Livebook!)
+    if (!livebookMounted) {
+      setLivebookStatus("Mounting /opt/livebook...");
+      appendLivebookLog("Mounting /dev/wdc (livebook-opt.erofs) at /opt/livebook...");
+      const mnt = await vm.exec(
+        "sh",
+        ["-c", "set -e; mkdir -p /opt/livebook; mountpoint -q /opt/livebook || mount -t erofs -o ro /dev/wdc /opt/livebook"],
+        { user: "root" }
+      );
+      if ((mnt.exitCode ?? mnt.code) !== 0) {
+        throw new Error(`Failed to mount /opt/livebook: ${mnt.stderr || mnt.stdout}`);
+      }
+      livebookMounted = true;
+    }
+
+    // 2. Register Service Worker + host bridge (once per VM lifecycle)
+    if (!livebookBridge) {
+      setLivebookStatus("Registering Service Worker...");
+      appendLivebookLog(`Registering /sw.js (transport=${livebookTransport})...`);
+      livebookBridge = createLivebookBridge({
+        vm,
+        port: 8080,
+        iframePort: 8081,
+        basePath: "/livebook",
+        transport: livebookTransport,
+        swUrl: "/sw.js",
+        shimSourceUrl: "/bridge/ws_shim.js",
+      });
+      await livebookBridge.registerServiceWorker();
+      appendLivebookLog("Service Worker active on /livebook/*");
+    } else {
+      await livebookBridge.setTransport(livebookTransport);
+    }
+
+    // 3. Seed quickstart + 11 CV notebooks into persistent /workspace
+    setLivebookStatus("Preparing /workspace notebooks...");
+    await syncNotebooksToWorkspace();
+    appendLivebookLog("Synced quickstart and CV notebooks into /workspace");
+
+    // 4. Spawn /opt/livebook/bin/livebook-server inside guest VM
+    setLivebookStatus("Booting Livebook server...");
+    appendLivebookLog("Spawning /opt/livebook/bin/livebook-server on 127.0.0.1:8080...");
+    const proc = await vm.spawn("/opt/livebook/bin/livebook-server", [], {
+      pty: false,
+      user: "root",
+      cwd: "/workspace",
+      env: {
+        HOME: "/data/livebook_home",
+        RELEASE_TMP: "/tmp/livebook_rel",
+        LIVEBOOK_PORT: "8080",
+        LIVEBOOK_IP: "127.0.0.1",
+        LIVEBOOK_IFRAME_PORT: "8081",
+        LIVEBOOK_TOKEN_ENABLED: "false",
+        LIVEBOOK_SHUTDOWN_ENABLED: "false",
+        LIVEBOOK_BASE_URL_PATH: "/livebook",
+        LIVEBOOK_IFRAME_URL: `${location.origin}/livebook/iframe/v6.html`,
+        LIVEBOOK_HOME: "/workspace",
+        LIVEBOOK_DATA_PATH: "/data/livebook_data",
+        MIX_HOME: "/data/mix",
+        HEX_HOME: "/data/hex",
+        XDG_CACHE_HOME: "/data/cache",
+        PYTHONX_CACHE_DIR: "/data/cache/pythonx",
+      },
+    });
+    livebookProc = proc;
+
+    const pipeStream = (stream, isErr) => {
+      if (!stream) return;
+      (async () => {
+        const dec = new TextDecoder();
+        const reader = stream.getReader();
+        let buf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const parts = buf.split("\n");
+          buf = parts.pop() || "";
+          for (const line of parts) {
+            if (line.trim()) appendLivebookLog(line, isErr);
+          }
+        }
+        if (buf.trim()) appendLivebookLog(buf, isErr);
+      })().catch(() => {});
+    };
+    pipeStream(proc.stdout, false);
+    pipeStream(proc.stderr, false);
+
+    // 5. Poll guest health endpoint via vm.fetch() until HTTP 200
+    let ready = false;
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (!vm || livebookProc !== proc) {
+        throw new Error("Livebook startup cancelled.");
+      }
+      try {
+        const r = await vm.fetch("http://127.0.0.1:8080/public/health");
+        if (r.status === 200) {
+          ready = true;
+          break;
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    if (!ready) {
+      throw new Error("Livebook did not respond on /public/health within 60 seconds.");
+    }
+
+    livebookBootSec = ((performance.now() - t0) / 1000).toFixed(1);
+    livebookState = "ready";
+    appendLivebookLog(`Livebook ready in ${livebookBootSec} s.`);
+    updateMachineStats();
+
+    if (livebookRefs?.stageEl) {
+      mountLivebookIframe(livebookPendingRoute || LIVEBOOK_QUICKSTART_ROUTE);
+    }
+  })().catch((err) => {
+    livebookState = "error";
+    livebookStartPromise = null;
+    const msg = err?.message || String(err);
+    setLivebookStatus("Failed to start");
+    appendLivebookLog(`Error: ${msg}`, true);
+    renderLivebookLoader("Could not start Livebook", msg, true);
+  });
+
+  return livebookStartPromise;
+}
+
+async function restartLivebook() {
+  if (livebookRefs?.btnReload) livebookRefs.btnReload.disabled = true;
+  if (livebookRefs?.btnHome) livebookRefs.btnHome.disabled = true;
+  if (livebookRefs?.btnQuickstart) livebookRefs.btnQuickstart.disabled = true;
+  setLivebookStatus("Restarting...");
+  livebookLogLines = ["Stopping Livebook server..."];
+  renderLivebookLoader("Restarting Livebook", "Stopping running sessions and starting a fresh Livebook server.");
+  await stopLivebookServer();
+  await ensureLivebookStarted(LIVEBOOK_QUICKSTART_ROUTE);
+}
+
+function openLivebookWindow(targetRoute = LIVEBOOK_QUICKSTART_ROUTE) {
+  if (wm.windows.has("livebook")) {
+    wm.focus("livebook");
+    if (livebookState === "ready" && livebookRefs?.iframe && targetRoute) {
+      const nextUrl = `/livebook${targetRoute.startsWith("/") ? targetRoute : "/" + targetRoute}`;
+      if (targetRoute !== LIVEBOOK_QUICKSTART_ROUTE || !livebookRefs.iframe.src.includes("/sessions/")) {
+        livebookRefs.iframe.src = nextUrl;
+      }
+    } else if (livebookState === "error") {
+      ensureLivebookStarted(targetRoute);
+    }
+    return;
+  }
+
+  const wrap = document.createElement("div");
+  wrap.className = "lb-body";
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "lb-toolbar";
+
+  const leftGrp = document.createElement("div");
+  leftGrp.className = "lb-toolbar-group";
+
+  const btnQuickstart = document.createElement("button");
+  btnQuickstart.className = "btn sm";
+  btnQuickstart.textContent = "Quickstart";
+  btnQuickstart.title = "Open Evision and Pythonx Quickstart notebook";
+  btnQuickstart.disabled = livebookState !== "ready";
+  btnQuickstart.addEventListener("click", () => {
+    if (livebookRefs?.iframe) livebookRefs.iframe.src = `/livebook${LIVEBOOK_QUICKSTART_ROUTE}`;
+  });
+
+  const btnHome = document.createElement("button");
+  btnHome.className = "btn sm";
+  btnHome.textContent = "Home";
+  btnHome.disabled = livebookState !== "ready";
+  btnHome.addEventListener("click", () => {
+    if (livebookRefs?.iframe) livebookRefs.iframe.src = "/livebook/";
+  });
+
+  const btnReload = document.createElement("button");
+  btnReload.className = "btn sm";
+  btnReload.textContent = "Reload";
+  btnReload.disabled = livebookState !== "ready";
+  btnReload.addEventListener("click", () => {
+    if (livebookRefs?.iframe) {
+      try {
+        livebookRefs.iframe.contentWindow?.location.reload();
+      } catch {
+        livebookRefs.iframe.src = livebookRefs.iframe.src;
+      }
+    }
+  });
+
+  const btnRestart = document.createElement("button");
+  btnRestart.className = "btn sm";
+  btnRestart.textContent = "Restart";
+  btnRestart.title = "Restart the Livebook server inside Linux";
+  btnRestart.addEventListener("click", () => restartLivebook());
+
+  const statusEl = document.createElement("span");
+  statusEl.className = "lb-status";
+  statusEl.textContent = livebookState === "ready" ? (livebookBootSec ? `Ready, ${livebookBootSec} s` : "Ready") : "Starting...";
+
+  leftGrp.appendChild(btnQuickstart);
+  leftGrp.appendChild(btnHome);
+  leftGrp.appendChild(btnReload);
+  leftGrp.appendChild(btnRestart);
+  leftGrp.appendChild(statusEl);
+
+  const rightGrp = document.createElement("div");
+  rightGrp.className = "lb-toolbar-group";
+
+  const selectWrap = document.createElement("div");
+  selectWrap.className = "lb-select-wrap";
+
+  const transportSel = document.createElement("select");
+  transportSel.className = "lb-select";
+  transportSel.title = "LiveView transport mode";
+  transportSel.innerHTML =
+    `<option value="websocket">WebSocket</option>` +
+    `<option value="longpoll">LongPoll</option>`;
+  transportSel.value = livebookTransport;
+  transportSel.addEventListener("change", async () => {
+    livebookTransport = transportSel.value;
+    localStorage.setItem("evision_livebook_transport", livebookTransport);
+    if (livebookBridge) {
+      await livebookBridge.setTransport(livebookTransport);
+      if (livebookState === "ready" && livebookRefs?.stageEl) {
+        mountLivebookIframe(LIVEBOOK_QUICKSTART_ROUTE);
+      }
+    }
+  });
+
+  const caret = document.createElement("span");
+  caret.className = "lb-select-caret";
+  caret.setAttribute("aria-hidden", "true");
+  caret.innerHTML = ICONS.min;
+
+  selectWrap.appendChild(transportSel);
+  selectWrap.appendChild(caret);
+  rightGrp.appendChild(selectWrap);
+
+  toolbar.appendChild(leftGrp);
+  toolbar.appendChild(rightGrp);
+
+  const stageEl = document.createElement("div");
+  stageEl.className = "lb-stage";
+
+  wrap.appendChild(toolbar);
+  wrap.appendChild(stageEl);
+
+  livebookRefs = {
+    stageEl,
+    statusEl,
+    logEl: null,
+    iframe: null,
+    transportSel,
+    btnReload,
+    btnHome,
+    btnQuickstart,
+    btnRestart,
+  };
+
+  const stage = wm.getStageRect();
+  wm.createWindow({
+    id: "livebook",
+    title: "Livebook",
+    shortTitle: "Livebook",
+    icon: ICONS.livebook,
+    closable: true,
+    w: Math.min(1040, Math.max(640, stage.w - 80)),
+    h: Math.min(700, Math.max(460, stage.h - 48)),
+    minW: 480,
+    minH: 360,
+    contentEl: wrap,
+    onClose: () => {
+      livebookRefs = null;
+    },
+  });
+
+  if (livebookState === "ready" && livebookBridge) {
+    mountLivebookIframe(targetRoute);
+  } else if (livebookState === "starting") {
+    livebookPendingRoute = targetRoute;
+    renderLivebookLoader(
+      "Starting Livebook",
+      "Mounting /opt/livebook lazily over HTTP Range and starting Livebook with preloaded Evision and Pythonx."
+    );
+  } else {
+    ensureLivebookStarted(targetRoute);
+  }
+}
+
+// Focus Livebook desktop window when clicking inside its iframe
+window.addEventListener("blur", () => {
+  setTimeout(() => {
+    if (livebookRefs?.iframe && document.activeElement === livebookRefs.iframe) {
+      if (wm.windows.has("livebook") && wm.focusedId !== "livebook") {
+        wm.focus("livebook");
+      }
+    }
+  }, 0);
+});
+
+// ==========================================================================
+// 5. Machine & Desktop Settings Window
+// ==========================================================================
+function openMachineWindow() {
+  if (wm.windows.has("machine")) {
+    wm.focus("machine");
+    updateMachineStats();
+    return;
+  }
+
+  const body = document.createElement("div");
+  body.className = "machine-body";
+
+  body.innerHTML = `
+    <div>
+      <div style="font-size:16px;font-weight:700;margin-bottom:3px;">Machine & Desktop</div>
+      <div style="font-size:12.5px;color:var(--muted);">
+        WebAssembly aarch64 Linux telemetry, 4 GiB OPFS storage, WebGPU Vulkan bridge & Wisp networking.
+      </div>
+    </div>
+
+    <div class="machine-grid">
+      <div class="stat-box"><div class="k">Guest CPUs</div><div class="v" id="ms-cpus">-</div></div>
+      <div class="stat-box"><div class="k">Runtime</div><div class="v" id="ms-rt">OTP ${metrics.otp}, Elixir ${metrics.elixir}</div></div>
+      <div class="stat-box"><div class="k">WebGPU / Vulkan</div><div class="v" id="ms-gpu">-</div></div>
+      <div class="stat-box"><div class="k">Persistent Disk (/workspace)</div><div class="v" id="ms-disk">-</div></div>
+      <div class="stat-box"><div class="k">EROFS Streamed Read</div><div class="v" id="ms-read">-</div></div>
+      <div class="stat-box"><div class="k">WASM JIT Blocks</div><div class="v" id="ms-jit">-</div></div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <div class="label">Virtual CPUs (SMP)</div>
+        <div class="desc" id="ms-cpu-desc">Default 8 vCPUs. Applied when you reboot the VM.</div>
+      </div>
+      <div class="seg-group" id="seg-cpus">
+        <button class="btn sm" data-cpus="1">1</button>
+        <button class="btn sm" data-cpus="2">2</button>
+        <button class="btn sm" data-cpus="4">4</button>
+        <button class="btn sm" data-cpus="8">8</button>
+        <button class="btn sm" data-cpus="16">16</button>
+      </div>
+    </div>
+
+    <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:6px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div class="label">Wisp Network Gateway (Cloudflare / LAN)</div>
+        <span style="font-size:11px;font-family:var(--font-mono);color:var(--muted);" id="ms-net-status">-</span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <input id="ms-wisp-url" type="text" value="${escapeHtml(configuredWispUrl)}" placeholder="wss://wisp.evision.app/"
+          style="flex:1;padding:5px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface-subtle);color:var(--text);font-family:var(--font-mono);font-size:11.8px;" />
+        <button class="btn sm" id="ms-wisp-save">Apply & Reboot</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <div class="label">Desktop Theme</div>
+        <div class="desc">Frosted glass appearance for windows, code blocks, and terminal.</div>
+      </div>
+      <div class="seg-group" id="seg-theme">
+        <button class="btn sm" data-theme="light">Light</button>
+        <button class="btn sm" data-theme="dark">Dark</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <div class="label">Wallpaper</div>
+        <div class="desc">Procedural high-DPI canvas backdrop.</div>
+      </div>
+      <div class="seg-group" id="seg-wp">
+        <button class="btn sm" data-wp="star-trails">Star Trails</button>
+        <button class="btn sm" data-wp="aurora">Aurora</button>
+        <button class="btn sm" data-wp="glacier">Glacier</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <div class="label">Session & VM Control</div>
+        <div class="desc">Tile layout, reset Elixir bindings, or reboot Linux.</div>
+      </div>
+      <div class="seg-group">
+        <button class="btn sm" id="ms-btn-tile">Tile</button>
+        <button class="btn sm" id="ms-btn-reset">↺ Reset BEAM</button>
+        <button class="btn sm" id="ms-btn-reboot">⟳ Reboot VM</button>
+      </div>
+    </div>
+  `;
+
+  machineStatEls = {
+    cpus: body.querySelector("#ms-cpus"),
+    rt: body.querySelector("#ms-rt"),
+    gpu: body.querySelector("#ms-gpu"),
+    disk: body.querySelector("#ms-disk"),
+    read: body.querySelector("#ms-read"),
+    jit: body.querySelector("#ms-jit"),
+    netStatus: body.querySelector("#ms-net-status"),
+    segTheme: body.querySelector("#seg-theme"),
+    segWp: body.querySelector("#seg-wp"),
+    segCpus: body.querySelector("#seg-cpus"),
+    cpuDesc: body.querySelector("#ms-cpu-desc"),
+  };
+
+  machineStatEls.segCpus.querySelectorAll("[data-cpus]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      configuredCpus = Number(btn.dataset.cpus);
+      localStorage.setItem("evision_cpus", String(configuredCpus));
+      syncMachineSettingsUI();
+      if (machineStatEls.cpuDesc) {
+        machineStatEls.cpuDesc.textContent = `Configured ${configuredCpus} vCPUs, click Reboot VM to apply.`;
+      }
+    });
+  });
+
+  body.querySelector("#ms-wisp-save").addEventListener("click", () => {
+    configuredWispUrl = body.querySelector("#ms-wisp-url").value.trim();
+    localStorage.setItem("evision_wisp_url", configuredWispUrl);
+    rebootVM();
+  });
+
+  machineStatEls.segTheme.querySelectorAll("[data-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => applyTheme(btn.dataset.theme));
+  });
+  machineStatEls.segWp.querySelectorAll("[data-wp]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      wallpaper.setPreset(btn.dataset.wp);
+      syncMachineSettingsUI();
+    });
+  });
+
+  body.querySelector("#ms-btn-tile").addEventListener("click", () => {
+    openTutorialWindow();
+    wm.tileDefaults("tutorial", "terminal-main");
+  });
+  body.querySelector("#ms-btn-reset").addEventListener("click", () => resetBeamBindings());
+  body.querySelector("#ms-btn-reboot").addEventListener("click", () => rebootVM());
+
+  wm.createWindow({
+    id: "machine",
+    title: "Machine",
+    shortTitle: "Machine",
+    icon: ICONS.settings,
+    closable: true,
+    w: 580,
+    h: 610,
+    minW: 380,
+    minH: 360,
+    contentEl: body,
+    onClose: () => {
+      machineStatEls = {};
+      if (machineUpdateTimer) {
+        clearInterval(machineUpdateTimer);
+        machineUpdateTimer = null;
+      }
+    },
+  });
+
+  syncMachineSettingsUI();
+  updateMachineStats();
+  if (!machineUpdateTimer) {
+    machineUpdateTimer = setInterval(updateMachineStats, 1500);
+  }
+}
+
+function syncMachineSettingsUI() {
+  if (!machineStatEls.segTheme) return;
+  machineStatEls.segTheme.querySelectorAll("[data-theme]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.theme === currentTheme);
+  });
+  machineStatEls.segWp.querySelectorAll("[data-wp]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.wp === wallpaper.preset);
+  });
+  machineStatEls.segCpus?.querySelectorAll("[data-cpus]").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.cpus) === configuredCpus);
+  });
+}
+
+function updateMachineStats() {
+  if (!machineStatEls.cpus) return;
+  const cpuText =
+    metrics.cpuLimit && metrics.cpus < configuredCpus
+      ? `${metrics.cpus} / ${configuredCpus} vCPUs (${metrics.cpuLimit.reason})`
+      : `${metrics.cpus} vCPU${metrics.cpus > 1 ? "s" : ""}`;
+  machineStatEls.cpus.textContent = cpuText;
+  machineStatEls.rt.textContent = `OTP ${metrics.otp}, Elixir ${metrics.elixir}`;
+  machineStatEls.gpu.textContent = metrics.gpuAdapter;
+  machineStatEls.disk.textContent = metrics.storageState;
+  machineStatEls.netStatus.textContent = metrics.netState;
+
+  if (vm) {
+    try {
+      const s = vm.stats();
+      if (s?.block) {
+        machineStatEls.read.textContent = `${formatMB(s.block.bytesRead)} (${s.block.reads} ops)`;
+      }
+      if (s?.jit) {
+        machineStatEls.jit.textContent = `${s.jit.compiled.toLocaleString()} (${s.jit.failed} failed)`;
+      }
+      if (s?.net) {
+        const tx = ((s.net.txBytes || 0) / 1024).toFixed(0);
+        const rx = ((s.net.rxBytes || 0) / 1024).toFixed(0);
+        machineStatEls.netStatus.textContent = `Wisp ↑${tx} KB ↓${rx} KB`;
+      }
+    } catch {}
+  }
+}
+
+// ==========================================================================
+// 6. Persistent BEAM Daemon & VM Lifecycle (with 4 GiB OPFS Data Disk!)
+// ==========================================================================
+async function bootVM() {
+  const mainTerm = terminalWindows.get("terminal-main");
+  if (mainTerm) {
+    mainTerm.tabs[0].term.writeln("\x1b[1mevision.app\x1b[0m, Elixir and OpenCV 5.1.0 on WebAssembly Linux");
+    mainTerm.tabs[0].term.writeln("");
+  }
+
+  setStatus("busy", "Checking WebAssembly JSPI & WebGPU…");
+  const tCheck = performance.now();
+  const [support, hasWebGPU] = await Promise.all([checkSupport(), probeWebGPU()]);
+  const checkMs = Math.round(performance.now() - tCheck);
+
+  if (!support.ok) {
+    setStatus("error", "Browser unsupported (needs JSPI)");
+    mainTerm?.writeBootLine("ERR", `Browser unsupported: ${support.problems.join("; ")}`, checkMs);
+    return;
+  }
+  mainTerm?.writeBootLine(
+    "OK",
+    `Browser capabilities ready (JSPI + ${hasWebGPU ? `WebGPU: ${metrics.gpuAdapter}` : "WebGL2"})`,
+    checkMs
+  );
+
+  const requestedCpus = configuredCpus;
+  setStatus("busy", "Booting aarch64 Linux kernel…");
+  const tBoot = performance.now();
+
+  const netSpec = configuredWispUrl
+    ? { kind: "net", backend: { kind: "wisp", servers: [configuredWispUrl] } }
+    : undefined;
+  metrics.netState = configuredWispUrl ? `Wisp (${configuredWispUrl})` : "Offline";
+
+  try {
+    vm = await createKernel({
+      distro: RUNTIME_CONFIG.distros.debian,
+      disks: [
+        {
+          kind: "http",
+          url: RUNTIME_CONFIG.distros.evision,
+          readOnly: true,
+        },
+        {
+          kind: "http",
+          url: RUNTIME_CONFIG.distros.livebook,
+          readOnly: true,
+        },
+        {
+          kind: "data",
+          template: "bundled",
+          backend: "opfs",
+          name: "evision_workspace",
+          size: 4 * 1024 * 1024 * 1024, // 4 GiB sparse persistent OPFS disk!
+          optional: true,
+        },
+      ],
+      memoryMiB: 2048,
+      memoryFallbackMiB: [1024, 512],
+      worker: true,
+      cpus: requestedCpus,
+      shm: true,
+      camera: cameraHub.asCameraSource(),
+      vk: hasWebGPU ? { powerPreference: "high-performance" } : false,
+      gl: true,
+      va: true,
+      net: netSpec,
+      commands: {
+        "kw-imshow": (ctx) => handleImshowCommand(ctx),
+      },
+      onProgress: (p) => {
+        if (p?.stage) setStatus("busy", `Booting Linux (${p.stage})…`);
+      },
+    });
+  } catch (err) {
+    setStatus("error", "Kernel boot failed");
+    mainTerm?.writeBootLine("ERR", `Kernel boot failed: ${err.message}`);
+    return;
+  }
+
+  metrics.bootMs = Math.round(performance.now() - tBoot);
+  const stats = vm.stats();
+  metrics.cpus = stats?.cpus || requestedCpus;
+  metrics.cpuLimit = stats?.cpuLimit || null;
+  mainTerm?.writeBootLine(
+    "OK",
+    `Booted aarch64 Linux (${metrics.cpus} vCPU${metrics.cpus > 1 ? "s" : ""}, V4L2 /dev/video0, WebGPU Vulkan, Wisp net)`,
+    metrics.bootMs
+  );
+
+  // Mount /opt/evision (EROFS /dev/wdb) AND 4 GiB OPFS data disk (/dev/wdd -> /data + /workspace).
+  // /dev/wdc (livebook-opt.erofs) is left unmounted until Livebook is opened, so 0 bytes are read at boot.
+  setStatus("busy", "Mounting /opt/evision and 4 GiB OPFS disk...");
+  const tMount = performance.now();
+  const mnt = await vm.exec(
+    "sh",
+    [
+      "-c",
+      'set -e\n' +
+        'mkdir -p /opt/evision /opt/livebook /data\n' +
+        'mount -t erofs -o ro /dev/wdb /opt/evision\n' +
+        'if [ -b /dev/wdd ]; then\n' +
+        '  mount /dev/wdd /data 2>/dev/null || (command -v mkfs.ext4 >/dev/null 2>&1 && mkfs.ext4 -q -F /dev/wdd && mount /dev/wdd /data) || true\n' +
+        '  if mountpoint -q /data; then\n' +
+        '    command -v resize2fs >/dev/null 2>&1 && resize2fs /dev/wdd >/dev/null 2>&1 || true\n' +
+        '    mkdir -p /data/workspace /data/mix /data/hex /data/cache/pythonx\n' +
+        '    rm -rf /workspace && ln -sfn /data/workspace /workspace\n' +
+        '    echo "OPFS_OK $(df -h /data | awk \'NR==2{print $2}\')"\n' +
+        '  else\n' +
+        '    mkdir -p /workspace /data/mix /data/hex /data/cache/pythonx\n' +
+        '    echo "TMPFS"\n' +
+        '  fi\n' +
+        'else\n' +
+        '  mkdir -p /workspace /data/mix /data/hex /data/cache/pythonx\n' +
+        '  echo "TMPFS"\n' +
+        'fi\n' +
+        'cat > /etc/profile.d/evision.sh <<\'EOF\'\n' +
+        'export PATH="/opt/evision/bin:/opt/evision/elixir/bin:/opt/evision/erlang/bin:/run/kw/bin:$PATH"\n' +
+        'export ELIXIR_ERL_OPTIONS="+fnu"\n' +
+        'export ERL_LIBS="/opt/evision/apps"\n' +
+        'export MIX_HOME="/data/mix"\n' +
+        'export HEX_HOME="/data/hex"\n' +
+        'export XDG_CACHE_HOME="/data/cache"\n' +
+        'export PYTHONX_CACHE_DIR="/data/cache/pythonx"\n' +
+        'EOF\n',
+    ],
+    { user: "root" }
+  );
+  metrics.mountMs = Math.round(performance.now() - tMount);
+  if ((mnt.exitCode ?? mnt.code) !== 0) {
+    setStatus("error", "Mount failed");
+    mainTerm?.writeBootLine("ERR", `Mount failed: ${mnt.stderr || mnt.stdout}`, metrics.mountMs);
+    return;
+  }
+
+  const mntOut = (mnt.stdout || "").trim();
+  const opfsMatch = mntOut.match(/OPFS_OK\s+(\S+)/);
+  if (opfsMatch) {
+    metrics.storageState = `OPFS (${opfsMatch[1]})`;
+    mainTerm?.writeBootLine("OK", `Mounted /opt/evision (EROFS) + /data (${opfsMatch[1]} persistent OPFS)`, metrics.mountMs);
+  } else {
+    metrics.storageState = "Memory (/workspace)";
+    mainTerm?.writeBootLine("OK", "Mounted /opt/evision (EROFS, lazy HTTP Range)", metrics.mountMs);
+  }
+
+  setStatus("busy", "Warming BEAM + OpenCV 5.1.0…");
+  await startPlaygroundDaemon(mainTerm);
+}
+
+async function startPlaygroundDaemon(mainTerm) {
+  const t0 = performance.now();
+  daemon = await vm.spawn(
+    "/opt/evision/bin/evision-elixir",
+    ["/opt/evision/bin/playground_daemon.exs"],
+    { pty: false, user: "root", cwd: "/workspace" }
+  );
+  daemonWriter = daemon.stdin.getWriter();
+
+  (async () => {
+    const dec = new TextDecoder();
+    const reader = daemon.stderr.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const s = dec.decode(value, { stream: true });
+      if (s.trim()) console.warn("[beam stderr]", s);
+    }
+  })().catch(() => {});
+
+  const readyPromise = new Promise((resolve, reject) => {
+    let buf = "";
+    const dec = new TextDecoder();
+    const reader = daemon.stdout.getReader();
+    (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf("\n")) !== -1) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line.startsWith("__EVISION_JSON__")) continue;
+            const msg = JSON.parse(line.slice("__EVISION_JSON__".length));
+            if (msg.type === "ready") {
+              resolve(msg);
+            } else if (msg.type === "result" && pendingEvals.has(msg.id)) {
+              const fn = pendingEvals.get(msg.id);
+              pendingEvals.delete(msg.id);
+              fn(msg);
+            } else if (msg.type === "reset") {
+              logPlayground("Elixir variable bindings reset to clean state.");
+              if (tutorialTimingEl) tutorialTimingEl.textContent = "BEAM state reset ✓";
+            }
+          }
+        }
+      } catch (e) {
+        reject(e);
+      }
+    })();
+  });
+
+  const ready = await readyPromise;
+  metrics.warmupMs = Math.round(performance.now() - t0);
+  metrics.daemonWarmupMs = ready.warmup_ms;
+  metrics.otp = ready.otp;
+  metrics.elixir = ready.elixir;
+  vmReady = true;
+
+  mainTerm?.writeBootLine(
+    "OK",
+    `Warmed BEAM OTP ${ready.otp} + Elixir ${ready.elixir} + OpenCV 5.1.0 NIF`,
+    metrics.warmupMs
+  );
+  mainTerm?.writeBootBanner();
+
+  for (const tw of terminalWindows.values()) {
+    await tw.connectAllPendingTabs();
+  }
+
+  if (pgRunBtn) pgRunBtn.disabled = false;
+  logPlayground("Ready.");
+  setStatus("ready", "Ready");
+  updateMachineStats();
+}
+
+// Serialized evaluation queue so "Run 1..N" resolves each cell cleanly in order!
+let evalChain = Promise.resolve();
+
+function evalInBeam(code, defaultTitle = "Preview") {
+  if (!daemonWriter) {
+    setStatus("busy", "Still booting Linux VM, please wait a second.");
+    return Promise.resolve(null);
+  }
+  const job = evalChain.then(async () => {
+    evalBusy = true;
+    setStatus("busy", "Running OpenCV 5.1.0…");
+    if (pgRunBtn) pgRunBtn.disabled = true;
+
+    const id = String(++reqCounter);
+    const resPromise = new Promise((resolve) => pendingEvals.set(id, resolve));
+    const payload = `${id}:${toBase64Utf8(defaultTitle)}:${toBase64Utf8(code)}\n`;
+    await daemonWriter.write(new TextEncoder().encode(payload));
+
+    const res = await resPromise;
+    metrics.lastEvalMs = res.elapsed_ms;
+    if (pgTimingEl) pgTimingEl.textContent = `${res.elapsed_ms} ms`;
+    if (tutorialTimingEl) tutorialTimingEl.textContent = `${res.elapsed_ms} ms`;
+
+    if (res.ok) {
+      const lines = [];
+      if (res.stdout) lines.push(res.stdout.trimEnd());
+      lines.push("=> " + res.value);
+      logPlayground(lines.join("\n"), false);
+    } else {
+      logPlayground((res.stdout ? res.stdout + "\n" : "") + res.error, true);
+    }
+
+    setStatus("ready", `Ready, last eval ${res.elapsed_ms} ms`);
+    if (pgRunBtn) pgRunBtn.disabled = false;
+    evalBusy = false;
+    updateMachineStats();
+    return res;
+  });
+
+  evalChain = job.catch(() => {});
+  return job;
+}
+
+async function stopLiveCamera() {
+  liveCameraStopping = true;
+  if (daemonWriter) {
+    await daemonWriter.write(new TextEncoder().encode("STOP_CAMERA\n"));
+  }
+}
+
+async function resetBeamBindings() {
+  liveCameraStopping = true;
+  if (!daemonWriter) return;
+  await daemonWriter.write(new TextEncoder().encode("RESET\n"));
+}
+
+async function rebootVM() {
+  if (!vm) return;
+  setStatus("busy", "Rebooting Linux VM...");
+  vmReady = false;
+  if (pgRunBtn) pgRunBtn.disabled = true;
+
+  // Cleanly tear down Livebook bridge & process before stopping VM
+  try { livebookProc?.kill?.(); } catch {}
+  try { livebookBridge?.destroy?.(); } catch {}
+  livebookProc = null;
+  livebookBridge = null;
+  livebookState = "idle";
+  livebookStartPromise = null;
+  livebookMounted = false;
+  livebookNotebooksSynced = false;
+  livebookBootSec = null;
+  if (wm.windows.has("livebook")) {
+    wm.close("livebook");
+  }
+
+  try { vm.stop(); } catch {}
+  vm = null;
+  daemon = null;
+  daemonWriter = null;
+  pendingEvals.clear();
+  evalBusy = false;
+
+  for (const tw of terminalWindows.values()) {
+    for (const tab of tw.tabs) {
+      tab.shell = null;
+      tab.connected = false;
+      tab.term.clear();
+    }
+  }
+  await bootVM();
+}
+
+// ==========================================================================
+// Bootstrap Desktop
+// ==========================================================================
+initTaskbar();
+applyTheme(currentTheme);
+
+openTutorialWindow();
+new TerminalWindowController({
+  id: "terminal-main",
+  title: "Terminal",
+  shortTitle: "Terminal",
+  closable: false,
+});
+wm.tileDefaults("tutorial", "terminal-main");
+if (wm.isMobile()) wm.focus("tutorial");
+
+bootVM();

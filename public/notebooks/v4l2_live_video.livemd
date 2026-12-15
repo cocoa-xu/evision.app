@@ -1,0 +1,101 @@
+# Real-Time V4L2 Video & Motion Detection
+
+Linux exposes a real **V4L2** camera device at `/dev/video0`. Switch the input source below between the built-in test scene, your webcam, a local video file, or screen capture, and `Evision.VideoCapture.videoCapture(0)` reads all of them identically.
+
+<!--WIDGET:camera-source-->
+
+## Step 1: Capture a Single Frame from `/dev/video0`
+
+```elixir
+cap = Evision.VideoCapture.videoCapture(0)
+backend = Evision.VideoCapture.getBackendName(cap)
+frame = Evision.VideoCapture.read(cap)
+Evision.VideoCapture.release(cap)
+
+IO.puts("Backend: #{backend} | Frame: #{inspect(frame.shape)}")
+frame |> imshow("V4L2 Snapshot")
+```
+
+## Step 2: Frame-Difference Motion Tracking
+
+Compare consecutive grayscale frames $I_t$ and $I_{t-1}$ via $M_t(x,y) = \mathbb{1}[|I_t - I_{t-1}| > \tau]$, clean noise with morphological opening, and bound moving objects with `Evision.findContours/3`:
+
+```elixir
+kernel = Evision.getStructuringElement(Evision.Constant.cv_MORPH_ELLIPSE(), {5, 5})
+
+live_camera("Live, Motion Detection", fn frame, prev_gray ->
+  gray =
+    frame
+    |> Evision.cvtColor(Evision.Constant.cv_COLOR_BGR2GRAY())
+    |> Evision.gaussianBlur({7, 7}, 0)
+
+  case prev_gray do
+    nil ->
+      {frame, gray}
+
+    prev ->
+      diff = Evision.absdiff(gray, prev)
+      {_, mask} = Evision.threshold(diff, 20, 255, Evision.Constant.cv_THRESH_BINARY())
+      clean = Evision.morphologyEx(mask, Evision.Constant.cv_MORPH_OPEN(), kernel)
+      {contours, _} = Evision.findContours(
+        clean,
+        Evision.Constant.cv_RETR_EXTERNAL(),
+        Evision.Constant.cv_CHAIN_APPROX_SIMPLE()
+      )
+
+      vis =
+        Enum.reduce(contours, frame, fn c, acc ->
+          if Evision.contourArea(c) > 350 do
+            {x, y, bw, bh} = Evision.boundingRect(c)
+            Evision.rectangle(acc, {x, y}, {x + bw, y + bh}, {74, 222, 128}, thickness: 2)
+          else
+            acc
+          end
+        end)
+
+      {vis, gray}
+  end
+end)
+```
+
+## Step 3: Live Canny Edge Stream
+
+```elixir
+live_camera("Live, Canny Edges", fn frame ->
+  frame
+  |> Evision.cvtColor(Evision.Constant.cv_COLOR_BGR2GRAY())
+  |> Evision.gaussianBlur({5, 5}, 1.2)
+  |> Evision.canny(50, 140)
+end)
+```
+
+## Step 4: Live QR Code Tracking
+
+```elixir
+detector = Evision.QRCodeDetector.qrCodeDetector()
+
+live_camera("Live, QR Tracker", fn frame ->
+  case Evision.QRCodeDetector.detectAndDecode(detector, frame) do
+    {text, %Evision.Mat{shape: {1, 4, 2}} = points, _} when byte_size(text) > 0 ->
+      pts =
+        points
+        |> Evision.Mat.to_nx()
+        |> Nx.as_type(:s32)
+        |> Nx.to_flat_list()
+        |> Enum.chunk_every(2)
+        |> Enum.map(fn [x, y] -> {x, y} end)
+
+      vis =
+        Enum.zip(pts, Enum.drop(pts, 1) ++ [hd(pts)])
+        |> Enum.reduce(frame, fn {p1, p2}, acc ->
+          Evision.line(acc, p1, p2, {74, 222, 128}, thickness: 3)
+        end)
+
+      Evision.putText(vis, text, {14, 52},
+        Evision.Constant.cv_FONT_HERSHEY_SIMPLEX(), 0.55, {74, 222, 128}, thickness: 2)
+
+    _ ->
+      frame
+  end
+end)
+```

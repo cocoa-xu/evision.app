@@ -1,0 +1,25 @@
+# Local Features: ORB Keypoints & Descriptors
+
+**ORB** (*Oriented FAST and Rotated BRIEF*) extracts fast, rotation-invariant binary keypoints used in SLAM, image stitching, and object tracking.
+
+For each FAST corner patch, ORB computes its intensity centroid $C$ from image moments $m_{pq} = \sum x^p y^q I(x, y)$ to obtain a repeatable canonical angle $\theta$:
+
+$$C = \left(\frac{m_{10}}{m_{00}},\; \frac{m_{01}}{m_{00}}\right), \qquad \theta = \operatorname{atan2}(m_{01}, m_{10}), \qquad d_H(\mathbf{a}, \mathbf{b}) = \operatorname{popcount}(\mathbf{a} \oplus \mathbf{b})$$
+
+## Step 1: Detect 300 ORB Keypoints & Compute 256-Bit Descriptors
+
+```elixir
+img = Evision.imread("/opt/evision/samples/dnn_detection_test.jpg")
+orb = Evision.ORB.create(nfeatures: 300)
+{kps, desc} = Evision.ORB.detectAndCompute(orb, img, Evision.Mat.empty())
+
+IO.puts("Detected #{length(kps)} keypoints | descriptor matrix: #{inspect(desc.shape)} (#{inspect(desc.type)})")
+:ok
+```
+
+## Step 2: Visualize Detected Keypoints
+
+```elixir
+Evision.drawKeypoints(img, kps, Evision.Mat.empty(), color: {56, 189, 248})
+|> imshow("ORB Keypoints (300)")
+```
