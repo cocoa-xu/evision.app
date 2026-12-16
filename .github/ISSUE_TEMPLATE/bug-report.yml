@@ -1,0 +1,24 @@
+name: Playground Bug Report
+description: Report an issue with the web desktop, Linux VM, Livebook, camera, or Files drive.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and the steps to reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Browser console or terminal logs (optional)
+      render: text
+  - type: input
+    id: environment
+    attributes:
+      label: Browser and OS
+      placeholder: Chrome 145 on macOS 15
+    validations:
+      required: true

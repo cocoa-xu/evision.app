@@ -438,6 +438,133 @@ html, body {
   flex: none;
 }
 .chapter-item.active .chapter-num { color: var(--accent); }
+.chapter-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chapter-remove {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 3px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.chapter-remove:hover {
+  background: rgba(220, 38, 38, 0.14);
+  color: var(--red);
+}
+
+.sidebar-footer {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-action {
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-soft);
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: background 0.1s, color 0.1s;
+}
+.sidebar-action:hover {
+  background: var(--taskbar-hover);
+  color: var(--text);
+}
+.sidebar-action .act-ico {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  flex: none;
+}
+.sidebar-action:hover .act-ico {
+  color: var(--accent);
+}
+
+/* Tutorial Bottom Community / Feedback Card */
+.nb-contribute-card {
+  margin-top: 28px;
+  padding: 14px 16px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.nb-contribute-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.nb-contribute-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text);
+}
+.nb-contribute-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.nb-contribute-desc {
+  margin: 0 !important;
+  font-size: 12.4px !important;
+  line-height: 1.55 !important;
+  color: var(--text-soft) !important;
+}
+.nb-contribute-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+a.btn {
+  text-decoration: none;
+}
+
+.cell-err-report {
+  color: var(--red);
+  text-decoration: none;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  background: rgba(220, 38, 38, 0.08);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.cell-err-report:hover {
+  background: rgba(220, 38, 38, 0.16);
+}
 
 .tutorial-content {
   flex: 1 1 auto;
@@ -1805,7 +1932,7 @@ html, body {
     overflow-x: auto;
     overflow-y: hidden;
   }
-  .sidebar-section { display: none; }
+  .sidebar-section, .sidebar-footer { display: none; }
   .chapter-item { width: auto; white-space: nowrap; padding: 5px 10px; }
   .tutorial-content { padding: 14px 16px 28px; }
   .tb-clock, .tb-hide-mobile { display: none !important; }

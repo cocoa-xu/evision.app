@@ -8,10 +8,15 @@ Live site: [https://evision.app](https://evision.app)
 
 - Step-by-step `.livemd` computer vision notebooks with persistent BEAM state, KaTeX math rendering, and `imshow` desktop image windows.
 - Full in-browser Livebook (`v0.19.12`) with preloaded `Evision`, `Nx`, `Kino` (including inline `Evision.Mat` image tabs), and `Pythonx` with bundled Python 3.13.5.
-- 4 GiB sparse persistent OPFS workspace disk (`/workspace`, plus cached Mix, Hex, and Pythonx uv directories under `/data`).
+- 4 GiB sparse persistent OPFS system/workspace disk (`/workspace`, plus cached Mix, Hex, and Pythonx uv directories under `/data`).
+- 8 GiB sparse persistent OPFS personal drive (`/home/user`, linked at `/workspace/my-files`) with a frosted-glass **Files** manager supporting drag-and-drop upload, download, and quick preview.
 - Virtual and live V4L2 camera input (`/dev/video0`) supporting test scene, webcam, video file, and screen capture.
 - WebGPU (Vulkan) and WebGL2 acceleration, multi-tab interactive Linux terminal, and Wisp outbound networking.
 - Lazy HTTP Range EROFS streaming so unused runtime layers are not downloaded until opened.
+
+## Contributing Tutorials
+
+All built-in interactive tutorials live in `public/notebooks/` as standard Livebook `.livemd` files. You can preview a local `.livemd` draft live in the browser via **Open Local .livemd** in the Notebooks sidebar, edit any notebook directly on GitHub, or report tutorial issues. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## Local Development
 

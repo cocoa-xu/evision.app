@@ -1,0 +1,50 @@
+name: Tutorial Error or Clarification
+description: Report a bug, typo, broken step, or unclear explanation in a notebook tutorial.
+title: "[Tutorial] "
+labels: ["tutorial"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve the Evision Playground tutorials! If you already know the fix, you can also edit the `.livemd` file directly on GitHub and open a pull request.
+  - type: input
+    id: notebook
+    attributes:
+      label: Notebook file
+      description: Path to the tutorial file in this repository.
+      placeholder: public/notebooks/pixels_and_color.livemd
+    validations:
+      required: true
+  - type: input
+    id: step
+    attributes:
+      label: Step or section (optional)
+      placeholder: Step 3
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: Issue type
+      options:
+        - Code error or failing step
+        - Unclear explanation or math formula
+        - Typo or formatting issue
+        - Outdated API or suggested improvement
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened or what could be clearer?
+      description: Describe the error, unexpected output, or part of the explanation that could be improved.
+    validations:
+      required: true
+  - type: textarea
+    id: error_output
+    attributes:
+      label: Error output or code snippet (optional)
+      render: text
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (optional)
+      placeholder: Evision Playground version, browser, OS

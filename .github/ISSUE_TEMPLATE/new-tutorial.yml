@@ -1,0 +1,41 @@
+name: Suggest or Submit a New Tutorial
+description: Propose a new Evision or OpenCV tutorial topic, or share a .livemd draft.
+title: "[New Tutorial] "
+labels: ["tutorial", "enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Want to contribute a new tutorial? You can either share your idea or `.livemd` draft here, or open a pull request adding `public/notebooks/<name>.livemd` and registering it in `public/livemd.js`. See [CONTRIBUTING.md](https://github.com/cocoa-xu/evision.app/blob/main/CONTRIBUTING.md) for a quick walkthrough.
+  - type: input
+    id: topic
+    attributes:
+      label: Tutorial title
+      placeholder: Optical Flow with Farneback
+    validations:
+      required: true
+  - type: dropdown
+    id: section
+    attributes:
+      label: Suggested section
+      options:
+        - Foundations
+        - Classical CV (.livemd)
+        - Geometry (.livemd)
+        - Features & Detection
+        - Live Video & DNN
+        - Pythonx & Livebook
+        - New section
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary and learning goals
+      description: What computer vision concept or Evision API does this tutorial teach, and what visual results will the reader see?
+    validations:
+      required: true
+  - type: textarea
+    id: livemd_source
+    attributes:
+      label: Draft .livemd content (optional)
+      description: Paste a Livebook .livemd draft here if you prefer not to open a pull request directly.
+      render: markdown

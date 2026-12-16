@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Evision Library (OpenCV Bindings)
+    url: https://github.com/cocoa-xu/evision/issues
+    about: Report bugs in the Evision Elixir/OpenCV NIF library itself.
+  - name: Contributing Guide
+    url: https://github.com/cocoa-xu/evision.app/blob/main/CONTRIBUTING.md
+    about: Learn how to add or edit a .livemd tutorial and preview it live in your browser.

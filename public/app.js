@@ -85,6 +85,10 @@ let metrics = {
   personalPct: 0,
 };
 
+const GITHUB_REPO_URL = "https://github.com/cocoa-xu/evision.app";
+const customNotebooks = []; // Local previewed .livemd drafts
+let customNotebookSeq = 0;
+
 let currentTheme = localStorage.getItem("evision_theme") || "light";
 let currentNotebookId =
   (restoredUiState?.notebookId && NOTEBOOKS.some((n) => n.id === restoredUiState.notebookId)
@@ -370,6 +374,9 @@ function openLauncherMenu(x, y) {
         danger: true,
         onClick: () => closeImshowList([...imshowOrder]),
       },
+      { sep: true },
+      { label: "Add a Tutorial (GitHub)", onClick: () => window.open(buildContributingUrl(), "_blank", "noopener,noreferrer") },
+      { label: "Report Issue (GitHub)", onClick: () => window.open(`${GITHUB_REPO_URL}/issues/new/choose`, "_blank", "noopener,noreferrer") },
       { sep: true },
       { label: "Reset BEAM State", onClick: () => resetBeamBindings() },
       {
@@ -1199,6 +1206,254 @@ async function showImshowWindow({ title, bytes, mime, shape, matType }) {
 // ==========================================================================
 // 3. Interactive .livemd Notebook Window (KDE Settings-Style 2-Pane)
 // ==========================================================================
+function findNotebookById(id) {
+  return NOTEBOOKS.find((n) => n.id === id) || customNotebooks.find((n) => n.id === id) || NOTEBOOKS[0];
+}
+
+function buildContributingUrl() {
+  return `${GITHUB_REPO_URL}/blob/main/CONTRIBUTING.md`;
+}
+
+function buildSuggestTutorialUrl() {
+  return `${GITHUB_REPO_URL}/issues/new?template=new-tutorial.yml`;
+}
+
+function buildNotebookEditUrl(nb) {
+  return `${GITHUB_REPO_URL}/edit/main/public${nb.file}`;
+}
+
+function buildNotebookBlobUrl(nb) {
+  return `${GITHUB_REPO_URL}/blob/main/public${nb.file}`;
+}
+
+function buildNewTutorialPrUrl(fileName, rawText = "") {
+  const safeFile = (fileName || "my_tutorial.livemd").endsWith(".livemd")
+    ? fileName || "my_tutorial.livemd"
+    : `${fileName}.livemd`;
+  const params = new URLSearchParams();
+  params.set("filename", safeFile);
+  if (rawText && rawText.length <= 3500) {
+    params.set("value", rawText);
+  }
+  return `${GITHUB_REPO_URL}/new/main/public/notebooks?${params.toString()}`;
+}
+
+function buildTutorialIssueUrl(nb, { step = null, issueType = null, errorOutput = null } = {}) {
+  const params = new URLSearchParams();
+  params.set("template", "tutorial-issue.yml");
+  const label = nb?.shortTitle || nb?.fileName || "Notebook";
+  const repoPath = nb?.file && !nb.isLocal ? `public${nb.file}` : nb?.fileName || "";
+  params.set("title", step ? `[Tutorial Error] ${label} (Step ${step})` : `[Tutorial] ${label}`);
+  if (repoPath) params.set("notebook", repoPath);
+  if (step) params.set("step", `Step ${step}`);
+  if (issueType) params.set("issue_type", issueType);
+  if (errorOutput) params.set("error_output", String(errorOutput).slice(0, 1200));
+  params.set(
+    "environment",
+    `Evision Playground v${runningAppVersion || activeManifest?.version || "1.2"}, OTP ${metrics.otp}, Elixir ${metrics.elixir}`
+  );
+  return `${GITHUB_REPO_URL}/issues/new?${params.toString()}`;
+}
+
+function openLocalLivemdDraft(fileName, rawText, guestPath = null) {
+  const safeName = (fileName || "draft.livemd").replace(/[\/\0]/g, "_").trim() || "draft.livemd";
+  const parsed = parseLivemd(rawText, { shortTitle: safeName.replace(/\.livemd$/i, "") });
+  const existing = customNotebooks.find((n) => n.fileName === safeName && n.guestPath === guestPath);
+  let rec;
+  if (existing) {
+    existing.rawText = rawText;
+    existing.shortTitle = parsed.title.slice(0, 26);
+    rec = existing;
+  } else {
+    rec = {
+      id: `local_${++customNotebookSeq}`,
+      section: "Local Drafts",
+      num: "★",
+      shortTitle: parsed.title.slice(0, 26),
+      fileName: safeName,
+      guestPath,
+      rawText,
+      isLocal: true,
+      lead: guestPath
+        ? `Live preview of ${guestPath}. Run every step here before submitting to GitHub.`
+        : `Live preview of local file ${safeName}. Run every step here before submitting to GitHub.`,
+    };
+    customNotebooks.push(rec);
+  }
+  currentNotebookId = rec.id;
+  openTutorialWindow();
+  if (tutorialSidebarEl) renderTutorialSidebar(tutorialSidebarEl);
+  renderCurrentNotebook();
+}
+
+function buildNotebookContributeCard(nb, rawText) {
+  const card = document.createElement("section");
+  card.className = "nb-contribute-card";
+
+  if (nb.isLocal) {
+    card.innerHTML = `
+      <div class="nb-contribute-head">
+        <span class="nb-contribute-title">Ready to share this tutorial?</span>
+        <span class="nb-contribute-path">${escapeHtml(nb.fileName)}</span>
+      </div>
+      <p class="nb-contribute-desc">
+        Previewing your .livemd draft in the interactive runner. Once every step looks right, submit it to the public repository via pull request or issue.
+      </p>
+      <div class="nb-contribute-actions">
+        <a class="btn primary sm" href="${escapeHtml(buildNewTutorialPrUrl(nb.fileName, rawText))}" target="_blank" rel="noopener noreferrer">
+          ${ICONS.edit}<span>Create File on GitHub</span>
+        </a>
+        <a class="btn sm" href="${escapeHtml(buildSuggestTutorialUrl())}" target="_blank" rel="noopener noreferrer">
+          ${ICONS.plus}<span>Submit via Issue</span>
+        </a>
+        <button class="btn sm" type="button" id="nb-btn-copy-src">
+          ${ICONS.copy}<span>Copy .livemd</span>
+        </button>
+        <a class="btn subtle sm" href="${escapeHtml(buildContributingUrl())}" target="_blank" rel="noopener noreferrer">
+          <span>Contributing Guide</span>${ICONS.externalLink}
+        </a>
+      </div>
+    `;
+    const btnCopy = card.querySelector("#nb-btn-copy-src");
+    btnCopy?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(rawText);
+        btnCopy.innerHTML = `${ICONS.copy}<span>Copied!</span>`;
+        setTimeout(() => {
+          btnCopy.innerHTML = `${ICONS.copy}<span>Copy .livemd</span>`;
+        }, 1200);
+      } catch {}
+    });
+    return card;
+  }
+
+  const repoPath = `public${nb.file}`;
+  card.innerHTML = `
+    <div class="nb-contribute-head">
+      <span class="nb-contribute-title">Improve this tutorial</span>
+      <span class="nb-contribute-path">${escapeHtml(repoPath)}</span>
+    </div>
+    <p class="nb-contribute-desc">
+      Spotted a typo, broken step, or unclear explanation? Edit this .livemd file directly on GitHub, report an issue, or contribute a new tutorial.
+    </p>
+    <div class="nb-contribute-actions">
+      <a class="btn primary sm" href="${escapeHtml(buildNotebookEditUrl(nb))}" target="_blank" rel="noopener noreferrer">
+        ${ICONS.edit}<span>Edit on GitHub</span>
+      </a>
+      <a class="btn sm" href="${escapeHtml(buildTutorialIssueUrl(nb))}" target="_blank" rel="noopener noreferrer">
+        ${ICONS.flag}<span>Report Issue</span>
+      </a>
+      <a class="btn sm" href="${escapeHtml(buildSuggestTutorialUrl())}" target="_blank" rel="noopener noreferrer">
+        ${ICONS.plus}<span>Add a Tutorial</span>
+      </a>
+      <a class="btn subtle sm" href="${escapeHtml(buildNotebookBlobUrl(nb))}" target="_blank" rel="noopener noreferrer">
+        <span>View Source</span>${ICONS.externalLink}
+      </a>
+    </div>
+  `;
+  return card;
+}
+
+function renderTutorialSidebar(sidebar) {
+  sidebar.innerHTML = "";
+
+  let lastSec = null;
+  for (const nb of NOTEBOOKS) {
+    if (nb.section !== lastSec) {
+      lastSec = nb.section;
+      const secEl = document.createElement("div");
+      secEl.className = "sidebar-section";
+      secEl.textContent = nb.section;
+      sidebar.appendChild(secEl);
+    }
+    const btn = document.createElement("button");
+    btn.className = "chapter-item" + (nb.id === currentNotebookId ? " active" : "");
+    btn.dataset.notebookId = nb.id;
+    btn.innerHTML = `<span class="chapter-num">${nb.num}</span><span class="chapter-label">${escapeHtml(nb.shortTitle)}</span>`;
+    btn.addEventListener("click", () => selectNotebook(nb.id, sidebar));
+    sidebar.appendChild(btn);
+  }
+
+  if (customNotebooks.length > 0) {
+    const secEl = document.createElement("div");
+    secEl.className = "sidebar-section";
+    secEl.textContent = "Local Drafts";
+    sidebar.appendChild(secEl);
+
+    for (const nb of customNotebooks) {
+      const btn = document.createElement("button");
+      btn.className = "chapter-item" + (nb.id === currentNotebookId ? " active" : "");
+      btn.dataset.notebookId = nb.id;
+      btn.title = nb.fileName;
+      btn.innerHTML =
+        `<span class="chapter-num">${nb.num}</span>` +
+        `<span class="chapter-label">${escapeHtml(nb.shortTitle)}</span>`;
+
+      const rmBtn = document.createElement("span");
+      rmBtn.className = "chapter-remove";
+      rmBtn.title = "Close local preview";
+      rmBtn.textContent = "×";
+      rmBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const idx = customNotebooks.findIndex((c) => c.id === nb.id);
+        if (idx !== -1) customNotebooks.splice(idx, 1);
+        if (currentNotebookId === nb.id) {
+          currentNotebookId = NOTEBOOKS[0].id;
+        }
+        renderTutorialSidebar(sidebar);
+        renderCurrentNotebook();
+      });
+      btn.appendChild(rmBtn);
+      btn.addEventListener("click", () => selectNotebook(nb.id, sidebar));
+      sidebar.appendChild(btn);
+    }
+  }
+
+  const footer = document.createElement("div");
+  footer.className = "sidebar-footer";
+
+  const localInput = document.createElement("input");
+  localInput.type = "file";
+  localInput.accept = ".livemd,.md,text/markdown";
+  localInput.style.display = "none";
+  localInput.addEventListener("change", async () => {
+    const file = localInput.files?.[0];
+    localInput.value = "";
+    if (!file) return;
+    const txt = await file.text();
+    openLocalLivemdDraft(file.name, txt, null);
+  });
+
+  const btnLocal = document.createElement("button");
+  btnLocal.className = "sidebar-action";
+  btnLocal.type = "button";
+  btnLocal.title = "Preview and run a local .livemd draft in the stepper";
+  btnLocal.innerHTML = `<span class="act-ico">${ICONS.upload}</span><span>Open Local .livemd</span>`;
+  btnLocal.addEventListener("click", () => localInput.click());
+
+  const linkAdd = document.createElement("a");
+  linkAdd.className = "sidebar-action";
+  linkAdd.href = buildContributingUrl();
+  linkAdd.target = "_blank";
+  linkAdd.rel = "noopener noreferrer";
+  linkAdd.title = "Learn how to add a tutorial to evision.app";
+  linkAdd.innerHTML = `<span class="act-ico">${ICONS.plus}</span><span>Add a Tutorial</span>`;
+
+  const linkIssue = document.createElement("a");
+  linkIssue.className = "sidebar-action";
+  linkIssue.href = `${GITHUB_REPO_URL}/issues/new/choose`;
+  linkIssue.target = "_blank";
+  linkIssue.rel = "noopener noreferrer";
+  linkIssue.title = "Report an error or suggest an improvement on GitHub";
+  linkIssue.innerHTML = `<span class="act-ico">${ICONS.flag}</span><span>Report Issue</span>`;
+
+  footer.appendChild(localInput);
+  footer.appendChild(btnLocal);
+  footer.appendChild(linkAdd);
+  footer.appendChild(linkIssue);
+  sidebar.appendChild(footer);
+}
+
 function openTutorialWindow() {
   if (wm.windows.has("tutorial")) {
     wm.focus("tutorial");
@@ -1216,22 +1471,7 @@ function openTutorialWindow() {
   content.className = "tutorial-content md-body";
   tutorialBodyEl = content;
 
-  let lastSec = null;
-  for (const nb of NOTEBOOKS) {
-    if (nb.section !== lastSec) {
-      lastSec = nb.section;
-      const secEl = document.createElement("div");
-      secEl.className = "sidebar-section";
-      secEl.textContent = nb.section;
-      sidebar.appendChild(secEl);
-    }
-    const btn = document.createElement("button");
-    btn.className = "chapter-item" + (nb.id === currentNotebookId ? " active" : "");
-    btn.dataset.notebookId = nb.id;
-    btn.innerHTML = `<span class="chapter-num">${nb.num}</span><span>${nb.shortTitle}</span>`;
-    btn.addEventListener("click", () => selectNotebook(nb.id, sidebar));
-    sidebar.appendChild(btn);
-  }
+  renderTutorialSidebar(sidebar);
 
   layout.appendChild(sidebar);
   layout.appendChild(content);
@@ -1258,8 +1498,26 @@ function openTutorialWindow() {
   btnOpenLb.className = "btn sm";
   btnOpenLb.textContent = "Open in Livebook";
   btnOpenLb.title = "Open this notebook in full Livebook";
-  btnOpenLb.addEventListener("click", () => {
-    const nb = NOTEBOOKS.find((n) => n.id === currentNotebookId);
+  btnOpenLb.addEventListener("click", async () => {
+    const nb = findNotebookById(currentNotebookId);
+    if (nb?.isLocal) {
+      if (nb.guestPath) {
+        openLivebookWindow(`/open?path=${encodeURIComponent(nb.guestPath)}`);
+        return;
+      }
+      if (vm && vmReady) {
+        const dest = joinGuestPath(PERSONAL_DRIVE_ROOT, nb.fileName);
+        try {
+          await writeGuestFileBytes(dest, new TextEncoder().encode(nb.rawText));
+          await vm.exec("sync", [], { user: "root" }).catch(() => {});
+          nb.guestPath = dest;
+          openLivebookWindow(`/open?path=${encodeURIComponent(dest)}`);
+          return;
+        } catch {}
+      }
+      openLivebookWindow(LIVEBOOK_QUICKSTART_ROUTE);
+      return;
+    }
     const fname = nb?.file?.split("/").pop();
     const targetPath =
       fname && fname.endsWith(".livemd")
@@ -1301,6 +1559,7 @@ function selectNotebook(notebookId, sidebarEl) {
 }
 
 async function fetchNotebookSource(nb) {
+  if (nb.isLocal) return nb.rawText;
   if (notebookCache.has(nb.file)) return notebookCache.get(nb.file);
   const resp = await fetch(nb.file);
   if (!resp.ok) throw new Error(`Failed to load ${nb.file} (HTTP ${resp.status})`);
@@ -1324,9 +1583,9 @@ function replaceWidgetMarker(container, markerName, el) {
 async function renderCurrentNotebook() {
   if (!tutorialBodyEl) return;
   camWidgetRefs = null;
-  const nb = NOTEBOOKS.find((n) => n.id === currentNotebookId) || NOTEBOOKS[0];
+  const nb = findNotebookById(currentNotebookId);
 
-  tutorialBodyEl.innerHTML = `<p class="lead">Loading ${escapeHtml(nb.file)}…</p>`;
+  tutorialBodyEl.innerHTML = `<p class="lead">Loading ${escapeHtml(nb.isLocal ? nb.fileName : nb.file)}...</p>`;
   let rawText;
   try {
     rawText = await fetchNotebookSource(nb);
@@ -1350,9 +1609,11 @@ async function renderCurrentNotebook() {
         </div>
       </div>`;
   } else {
-    const badge = nb.official
-      ? `<span class="step-pill done" style="margin-bottom:6px;">Official .livemd, ${parsed.totalSteps} steps</span>`
-      : `<span class="step-pill" style="margin-bottom:6px;">${parsed.totalSteps} steps</span>`;
+    const badge = nb.isLocal
+      ? `<span class="step-pill" style="margin-bottom:6px;">Local .livemd preview, ${parsed.totalSteps} steps</span>`
+      : nb.official
+        ? `<span class="step-pill done" style="margin-bottom:6px;">Official .livemd, ${parsed.totalSteps} steps</span>`
+        : `<span class="step-pill" style="margin-bottom:6px;">${parsed.totalSteps} steps</span>`;
     headerWrap.innerHTML = `${badge}<h1>${escapeHtml(parsed.title)}</h1><p class="lead">${escapeHtml(nb.lead)}</p>`;
   }
   tutorialBodyEl.appendChild(headerWrap);
@@ -1404,6 +1665,7 @@ async function renderCurrentNotebook() {
       outBox.style.display = "none";
 
       const cellRecord = {
+        nb,
         step: blk.step,
         lang: blk.lang,
         code: blk.code,
@@ -1482,6 +1744,7 @@ async function renderCurrentNotebook() {
   }
 
   mountTutorialWidgets(tutorialBodyEl, nb);
+  tutorialBodyEl.appendChild(buildNotebookContributeCard(nb, rawText));
   tutorialBodyEl.scrollTop = 0;
 }
 
@@ -1490,7 +1753,7 @@ async function runSingleNotebookCell(cell) {
   syncPlaygroundCode(cell.code, cell.defaultTitle);
   cell.outBox.style.display = "block";
   cell.outBox.classList.remove("err");
-  cell.outBox.textContent = "Running…";
+  cell.outBox.textContent = "Running...";
 
   const res = await evalInBeam(cell.code, cell.defaultTitle);
   if (!res) {
@@ -1510,10 +1773,21 @@ async function runSingleNotebookCell(cell) {
       escapeHtml(lines.join("\n"));
     return true;
   } else {
+    const errText = (res.stdout ? res.stdout + "\n" : "") + res.error;
     cell.outBox.classList.add("err");
+    const reportLink =
+      cell.nb && !cell.nb.isLocal
+        ? `<a class="cell-err-report" href="${escapeHtml(
+            buildTutorialIssueUrl(cell.nb, {
+              step: cell.step,
+              issueType: "Code error or failing step",
+              errorOutput: errText,
+            })
+          )}" target="_blank" rel="noopener noreferrer">${ICONS.flag}<span>Report this error</span></a>`
+        : "";
     cell.outBox.innerHTML =
-      `<div class="cell-out-meta"><span>Error</span><span>${res.elapsed_ms} ms</span></div>` +
-      escapeHtml((res.stdout ? res.stdout + "\n" : "") + res.error);
+      `<div class="cell-out-meta"><span>Error, ${res.elapsed_ms} ms</span>${reportLink}</div>` +
+      escapeHtml(errText);
     return false;
   }
 }
@@ -2976,6 +3250,25 @@ async function refreshFilesWindow() {
       } catch {}
     });
     btnGrp.appendChild(btnCopy);
+
+    if (entry.type !== "d" && entry.name.toLowerCase().endsWith(".livemd")) {
+      const btnPreview = document.createElement("button");
+      btnPreview.className = "files-row-btn";
+      btnPreview.type = "button";
+      btnPreview.title = `Preview ${entry.name} in Notebooks`;
+      btnPreview.innerHTML = ICONS.book;
+      btnPreview.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        try {
+          const bytes = await readGuestFileBytes(fullPath);
+          const text = new TextDecoder().decode(bytes);
+          openLocalLivemdDraft(entry.name, text, fullPath);
+        } catch (err) {
+          showNoticeToast("Could not preview notebook", err?.message || String(err), 4500);
+        }
+      });
+      btnGrp.appendChild(btnPreview);
+    }
 
     if (entry.type !== "d") {
       const btnDl = document.createElement("button");
