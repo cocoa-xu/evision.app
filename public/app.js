@@ -3,12 +3,29 @@
 // Features: OTP 29 + Elixir 1.20 + OpenCV 5.1.0 + Native .livemd Stepper
 //           + 4 GiB OPFS Persistent Disk + V4L2 Camera + WebGPU + Wisp Net
 // ==========================================================================
-import { checkSupport, createKernel } from "/unkernel/dist/web.mjs";
+import { checkSupport, createKernel, decodeSnapshot, encodeSnapshot } from "/unkernel/dist/web.mjs";
 import { RUNTIME_CONFIG } from "/config.js";
 import { ICONS, WallpaperRenderer, WindowManager } from "/wm.js";
 import { NOTEBOOKS, parseLivemd, renderMarkdownWithMath, escapeHtml } from "/livemd.js";
 import { VirtualCameraHub } from "/camera.js";
 import { createLivebookBridge } from "/bridge/livebook_bridge.js";
+import {
+  buildFallbackManifest,
+  clearVmSession,
+  consumeFreshBootOnce,
+  fetchAppVersion,
+  fetchImageManifest,
+  formatRelativeAge,
+  getOrCreateNetMac,
+  getPinnedManifest,
+  loadUiState,
+  loadVmSession,
+  randomizeNetMac,
+  saveUiState,
+  saveVmSession,
+  setFreshBootOnce,
+  setPinnedManifest,
+} from "/session.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -31,6 +48,21 @@ let configuredWispUrl =
   RUNTIME_CONFIG.wispOverride !== null
     ? RUNTIME_CONFIG.wispOverride
     : localStorage.getItem("evision_wisp_url") ?? RUNTIME_CONFIG.defaultWispUrl;
+let configuredMac = getOrCreateNetMac();
+
+let activeManifest = buildFallbackManifest(RUNTIME_CONFIG);
+let runningAppVersion = RUNTIME_CONFIG.imageVersion;
+let activeHasWebGPU = false;
+let vmSuspended = false;
+let suspendInProgress = false;
+let dismissedUpdateKey = null;
+let lastUpdateCheckAt = 0;
+let periodicSaveTimer = null;
+let periodicUpdateTimer = null;
+let toastStackEl = null;
+let updateToastEl = null;
+let suspendedToastEl = null;
+let restoredUiState = loadUiState();
 
 let metrics = {
   bootMs: null,
@@ -48,7 +80,10 @@ let metrics = {
 };
 
 let currentTheme = localStorage.getItem("evision_theme") || "light";
-let currentNotebookId = NOTEBOOKS[0].id;
+let currentNotebookId =
+  (restoredUiState?.notebookId && NOTEBOOKS.some((n) => n.id === restoredUiState.notebookId)
+    ? restoredUiState.notebookId
+    : NOTEBOOKS[0].id);
 const notebookCache = new Map(); // file -> raw .livemd text
 let liveCameraStopping = false;
 
@@ -306,6 +341,11 @@ function openLauncherMenu(x, y) {
       },
       { sep: true },
       { label: "Reset BEAM State", onClick: () => resetBeamBindings() },
+      {
+        label: "Suspend Session",
+        disabled: !vmReady || suspendInProgress,
+        onClick: () => suspendVM(),
+      },
       { label: "Reboot Linux VM", danger: true, onClick: () => rebootVM() },
     ],
     true
@@ -653,6 +693,34 @@ class TerminalWindowController {
     }
   }
 
+  async attachShell(tab, ttySnap) {
+    if (!vm || tab.connected) return false;
+    tab.connected = true;
+    this.fitTab(tab);
+    try {
+      const shell = await vm.attach(ttySnap, {
+        cols: tab.term.cols || 80,
+        rows: tab.term.rows || 24,
+      });
+      tab.shell = shell;
+      const dec = new TextDecoder();
+      shell.output
+        .pipeTo(
+          new WritableStream({
+            write(chunk) {
+              tab.term.write(dec.decode(chunk, { stream: true }));
+            },
+          })
+        )
+        .catch(() => {});
+      this.fitTab(tab);
+      return true;
+    } catch {
+      tab.connected = false;
+      return false;
+    }
+  }
+
   async connectShell(tab) {
     if (!vm || tab.connected) return;
     tab.connected = true;
@@ -661,6 +729,7 @@ class TerminalWindowController {
       const shell = await vm.spawn("bash", ["-l"], {
         cols: tab.term.cols || 80,
         rows: tab.term.rows || 24,
+        detachable: true,
         user: "root",
         cwd: "/workspace",
         env: {
@@ -1144,6 +1213,7 @@ function selectNotebook(notebookId, sidebarEl) {
     el.classList.toggle("active", el.dataset.notebookId === notebookId);
   });
   renderCurrentNotebook();
+  persistDesktopState();
 }
 
 async function fetchNotebookSource(nb) {
@@ -1679,6 +1749,7 @@ function openPlaygroundWindow(initialCode = null, defaultTitle = "Preview") {
   pgEditor.setAttribute("autocorrect", "off");
   pgEditor.value =
     initialCode ||
+    restoredUiState?.playgroundCode ||
     `img = Evision.imread("/opt/evision/samples/dnn_detection_test.jpg")\n` +
       `gray = Evision.cvtColor(img, Evision.Constant.cv_COLOR_BGR2GRAY())\n` +
       `edges = Evision.canny(Evision.gaussianBlur(gray, {5, 5}, 1.4), 60, 160)\n` +
@@ -2011,59 +2082,43 @@ async function ensureLivebookStarted(targetRoute = LIVEBOOK_QUICKSTART_ROUTE) {
     await syncNotebooksToWorkspace();
     appendLivebookLog("Synced quickstart and CV notebooks into /workspace");
 
-    // 4. Spawn /opt/livebook/bin/livebook-server inside guest VM
+    // 4. Start /opt/livebook/bin/livebook-server daemonized via setsid so it
+    // survives full VM Suspend/Resume without dying on vsock pipe reset.
     setLivebookStatus("Booting Livebook server...");
-    appendLivebookLog("Spawning /opt/livebook/bin/livebook-server on 127.0.0.1:8080...");
-    const proc = await vm.spawn("/opt/livebook/bin/livebook-server", [], {
-      pty: false,
-      user: "root",
-      cwd: "/workspace",
-      env: {
-        HOME: "/data/livebook_home",
-        RELEASE_TMP: "/tmp/livebook_rel",
-        LIVEBOOK_PORT: "8080",
-        LIVEBOOK_IP: "127.0.0.1",
-        LIVEBOOK_IFRAME_PORT: "8081",
-        LIVEBOOK_TOKEN_ENABLED: "false",
-        LIVEBOOK_SHUTDOWN_ENABLED: "false",
-        LIVEBOOK_BASE_URL_PATH: "/livebook",
-        LIVEBOOK_IFRAME_URL: `${location.origin}/livebook/iframe/v6.html`,
-        LIVEBOOK_HOME: "/workspace",
-        LIVEBOOK_DATA_PATH: "/data/livebook_data",
-        MIX_HOME: "/data/mix",
-        HEX_HOME: "/data/hex",
-        XDG_CACHE_HOME: "/data/cache",
-        PYTHONX_CACHE_DIR: "/data/cache/pythonx",
-      },
-    });
-    livebookProc = proc;
-
-    const pipeStream = (stream, isErr) => {
-      if (!stream) return;
-      (async () => {
-        const dec = new TextDecoder();
-        const reader = stream.getReader();
-        let buf = "";
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          const parts = buf.split("\n");
-          buf = parts.pop() || "";
-          for (const line of parts) {
-            if (line.trim()) appendLivebookLog(line, isErr);
-          }
-        }
-        if (buf.trim()) appendLivebookLog(buf, isErr);
-      })().catch(() => {});
-    };
-    pipeStream(proc.stdout, false);
-    pipeStream(proc.stderr, false);
+    appendLivebookLog("Starting /opt/livebook/bin/livebook-server daemon on 127.0.0.1:8080...");
+    const startToken = Symbol("livebook-start");
+    livebookProc = startToken;
+    await vm.exec(
+      "sh",
+      ["-c", "rm -f /tmp/livebook.log && setsid /opt/livebook/bin/livebook-server </dev/null >/tmp/livebook.log 2>&1 &"],
+      {
+        user: "root",
+        cwd: "/workspace",
+        env: {
+          HOME: "/data/livebook_home",
+          RELEASE_TMP: "/tmp/livebook_rel",
+          LIVEBOOK_PORT: "8080",
+          LIVEBOOK_IP: "127.0.0.1",
+          LIVEBOOK_IFRAME_PORT: "8081",
+          LIVEBOOK_TOKEN_ENABLED: "false",
+          LIVEBOOK_SHUTDOWN_ENABLED: "false",
+          LIVEBOOK_BASE_URL_PATH: "/livebook",
+          LIVEBOOK_IFRAME_URL: `${location.origin}/livebook/iframe/v6.html`,
+          LIVEBOOK_HOME: "/workspace",
+          LIVEBOOK_DATA_PATH: "/data/livebook_data",
+          MIX_HOME: "/data/mix",
+          HEX_HOME: "/data/hex",
+          XDG_CACHE_HOME: "/data/cache",
+          PYTHONX_CACHE_DIR: "/data/cache/pythonx",
+        },
+      }
+    );
 
     // 5. Poll guest health endpoint via vm.fetch() until HTTP 200
     let ready = false;
+    let lastLogLen = 0;
     for (let attempt = 0; attempt < 240; attempt++) {
-      if (!vm || livebookProc !== proc) {
+      if (!vm || livebookProc !== startToken) {
         throw new Error("Livebook startup cancelled.");
       }
       try {
@@ -2073,6 +2128,19 @@ async function ensureLivebookStarted(targetRoute = LIVEBOOK_QUICKSTART_ROUTE) {
           break;
         }
       } catch {}
+      if (attempt > 0 && attempt % 4 === 0) {
+        try {
+          const lr = await vm.exec("sh", ["-c", "cat /tmp/livebook.log 2>/dev/null || true"], { user: "root" });
+          const txt = lr.stdout || "";
+          if (txt.length > lastLogLen) {
+            const delta = txt.slice(lastLogLen);
+            lastLogLen = txt.length;
+            for (const line of delta.split("\n")) {
+              if (line.trim()) appendLivebookLog(line, false);
+            }
+          }
+        } catch {}
+      }
       await new Promise((r) => setTimeout(r, 250));
     }
 
@@ -2277,6 +2345,219 @@ window.addEventListener("blur", () => {
 });
 
 // ==========================================================================
+// 4.8. Desktop UI State, Floating Toasts & Non-Intrusive Update Checks
+// ==========================================================================
+function ensureToastStack() {
+  if (!toastStackEl) {
+    toastStackEl = document.createElement("div");
+    toastStackEl.className = "toast-stack";
+    document.body.appendChild(toastStackEl);
+  }
+  return toastStackEl;
+}
+
+function showNoticeToast(title, desc, durationMs = 4500) {
+  const stack = ensureToastStack();
+  const card = document.createElement("div");
+  card.className = "toast-card";
+  card.innerHTML =
+    `<div class="toast-title"><span>${escapeHtml(title)}</span></div>` +
+    (desc ? `<div class="toast-desc">${escapeHtml(desc)}</div>` : "");
+  stack.appendChild(card);
+  setTimeout(() => card.remove(), durationMs);
+}
+
+function clearSuspendedToast() {
+  if (suspendedToastEl) {
+    suspendedToastEl.remove();
+    suspendedToastEl = null;
+  }
+}
+
+function showSuspendedToast(meta) {
+  clearSuspendedToast();
+  const stack = ensureToastStack();
+  const card = document.createElement("div");
+  card.className = "toast-card accent";
+  const mb = meta?.bytes ? `${(meta.bytes / (1024 * 1024)).toFixed(1)} MB` : "";
+  card.innerHTML = `
+    <div class="toast-title">
+      <span>Session suspended</span>
+      ${mb ? `<span class="toast-badge">${escapeHtml(mb)}</span>` : ""}
+    </div>
+    <div class="toast-desc">
+      VM state saved locally. You can close this tab and return later, or resume right now.
+    </div>
+    <div class="toast-actions">
+      <button class="btn subtle sm" id="toast-btn-fresh">Fresh Boot</button>
+      <button class="btn primary sm" id="toast-btn-resume">Resume</button>
+    </div>
+  `;
+  card.querySelector("#toast-btn-resume").addEventListener("click", () => {
+    clearSuspendedToast();
+    bootVM({ fresh: false });
+  });
+  card.querySelector("#toast-btn-fresh").addEventListener("click", async () => {
+    clearSuspendedToast();
+    await clearVmSession();
+    bootVM({ fresh: true });
+  });
+  stack.appendChild(card);
+  suspendedToastEl = card;
+}
+
+function dismissUpdateToast() {
+  if (updateToastEl) {
+    updateToastEl.remove();
+    updateToastEl = null;
+  }
+}
+
+function showUpdateToast({ targetLabel, latestManifest, latestAppVersion, notes }) {
+  if (dismissedUpdateKey === targetLabel) return;
+  dismissUpdateToast();
+  const stack = ensureToastStack();
+  const card = document.createElement("div");
+  card.className = "toast-card accent";
+  card.innerHTML = `
+    <div class="toast-title">
+      <span>Update available</span>
+      <span class="toast-badge">${escapeHtml(targetLabel)}</span>
+    </div>
+    <div class="toast-desc">
+      ${escapeHtml(notes || "A newer system release is available.")} Your /workspace files stay intact.
+    </div>
+    <div class="toast-actions">
+      <button class="btn subtle sm" id="toast-btn-later">Later</button>
+      <button class="btn primary sm" id="toast-btn-update">Update & Reload</button>
+    </div>
+  `;
+  card.querySelector("#toast-btn-later").addEventListener("click", () => {
+    dismissedUpdateKey = targetLabel;
+    dismissUpdateToast();
+  });
+  card.querySelector("#toast-btn-update").addEventListener("click", async () => {
+    const btn = card.querySelector("#toast-btn-update");
+    btn.disabled = true;
+    btn.textContent = "Updating...";
+    await applyUpdateAndReload(latestManifest, latestAppVersion);
+  });
+  stack.appendChild(card);
+  updateToastEl = card;
+}
+
+function getCurrentLivebookRoute() {
+  try {
+    const loc = livebookRefs?.iframe?.contentWindow?.location;
+    if (loc && loc.pathname && loc.pathname.startsWith("/livebook")) {
+      const rel = loc.pathname.slice("/livebook".length) || "/";
+      return rel + (loc.search || "");
+    }
+  } catch {}
+  return livebookPendingRoute || LIVEBOOK_QUICKSTART_ROUTE;
+}
+
+function captureUiState() {
+  return {
+    notebookId: currentNotebookId,
+    playgroundOpen: wm.windows.has("playground"),
+    playgroundCode: pgEditor ? pgEditor.value : restoredUiState?.playgroundCode || null,
+    playgroundTitle: pgDefaultTitle,
+    livebookOpen: wm.windows.has("livebook"),
+    livebookRoute: getCurrentLivebookRoute(),
+    livebookRunning: livebookState === "ready",
+  };
+}
+
+function persistDesktopState() {
+  const st = captureUiState();
+  restoredUiState = st;
+  saveUiState(st);
+  return st;
+}
+
+async function applyUpdateAndReload(latestManifest) {
+  persistDesktopState();
+  if (vm && vmReady) {
+    try {
+      await vm.exec("sync", [], { user: "root" });
+    } catch {}
+  }
+  await clearVmSession();
+  if (latestManifest) {
+    setPinnedManifest(latestManifest);
+  }
+  setFreshBootOnce();
+  location.reload();
+}
+
+function manifestHasNewerImages(latest, current) {
+  if (!latest || !current) return false;
+  if (latest.version !== current.version) return true;
+  for (const k of ["debian", "evision", "livebook"]) {
+    const a = latest.images?.[k];
+    const b = current.images?.[k];
+    if (!a || !b) continue;
+    if (a.sha256 && b.sha256 && a.sha256 !== b.sha256) return true;
+    if (a.url && b.url && a.url !== b.url) return true;
+  }
+  return false;
+}
+
+async function checkForUpdatesNow(manual = false) {
+  const now = Date.now();
+  if (!manual && now - lastUpdateCheckAt < 120_000) return;
+  lastUpdateCheckAt = now;
+
+  const [latestManifest, latestApp] = await Promise.all([
+    fetchImageManifest(RUNTIME_CONFIG.manifestUrl),
+    fetchAppVersion(),
+  ]);
+
+  const imgChanged = Boolean(latestManifest && !activeManifest?.fallback && manifestHasNewerImages(latestManifest, activeManifest));
+  const appChanged = Boolean(latestApp?.appVersion && runningAppVersion && latestApp.appVersion !== runningAppVersion);
+
+  if (imgChanged || appChanged) {
+    const ver = latestManifest?.version || latestApp?.appVersion || "new";
+    if (manual) dismissedUpdateKey = null;
+    showUpdateToast({
+      targetLabel: `v${ver}`,
+      latestManifest: latestManifest || activeManifest,
+      latestAppVersion: latestApp?.appVersion || runningAppVersion,
+      notes: latestManifest?.notes || "A newer version of Evision Playground is ready.",
+    });
+  } else if (manual) {
+    showNoticeToast("Up to date", `Running version ${activeManifest?.version || runningAppVersion}.`);
+  }
+}
+
+function startBackgroundMaintenance() {
+  if (!periodicSaveTimer) {
+    periodicSaveTimer = setInterval(() => {
+      persistDesktopState();
+      if (vm && vmReady && !vmSuspended && !suspendInProgress) {
+        vm.exec("sync", [], { user: "root" }).catch(() => {});
+      }
+    }, 30_000);
+  }
+  if (!periodicUpdateTimer) {
+    periodicUpdateTimer = setInterval(() => checkForUpdatesNow(false), 15 * 60 * 1000);
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    // Keep CPU/GPU running in background, just persist UI state and flush /data
+    persistDesktopState();
+    if (vm && vmReady && !vmSuspended && !suspendInProgress) {
+      vm.exec("sync", [], { user: "root" }).catch(() => {});
+    }
+  } else if (document.visibilityState === "visible") {
+    checkForUpdatesNow(false);
+  }
+});
+
+// ==========================================================================
 // 5. Machine & Desktop Settings Window
 // ==========================================================================
 function openMachineWindow() {
@@ -2334,6 +2615,27 @@ function openMachineWindow() {
 
     <div class="setting-row">
       <div>
+        <div class="label">Network MAC Address</div>
+        <div class="desc" id="ms-mac-desc">Persisted for VM snapshot resume. Randomizing takes effect on next reboot.</div>
+      </div>
+      <div class="seg-group" style="align-items:center;gap:8px;">
+        <span id="ms-mac-val" style="font-family:var(--font-mono);font-size:11.8px;color:var(--text-soft);">${escapeHtml(configuredMac)}</span>
+        <button class="btn sm" id="ms-mac-rand">Randomize</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <div class="label">System Version</div>
+        <div class="desc" id="ms-ver-desc">Running v${escapeHtml(activeManifest?.version || runningAppVersion)}, /workspace files persist across updates.</div>
+      </div>
+      <div class="seg-group">
+        <button class="btn sm" id="ms-btn-check-upd">Check Updates</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
         <div class="label">Desktop Theme</div>
         <div class="desc">Frosted glass appearance for windows, code blocks, and terminal.</div>
       </div>
@@ -2358,10 +2660,11 @@ function openMachineWindow() {
     <div class="setting-row">
       <div>
         <div class="label">Session & VM Control</div>
-        <div class="desc">Tile layout, reset Elixir bindings, or reboot Linux.</div>
+        <div class="desc">Save live VM snapshot locally, reset Elixir bindings, or reboot Linux.</div>
       </div>
       <div class="seg-group">
         <button class="btn sm" id="ms-btn-tile">Tile</button>
+        <button class="btn sm" id="ms-btn-suspend">Suspend</button>
         <button class="btn sm" id="ms-btn-reset">↺ Reset BEAM</button>
         <button class="btn sm" id="ms-btn-reboot">⟳ Reboot VM</button>
       </div>
@@ -2398,6 +2701,21 @@ function openMachineWindow() {
     localStorage.setItem("evision_wisp_url", configuredWispUrl);
     rebootVM();
   });
+
+  body.querySelector("#ms-mac-rand").addEventListener("click", async () => {
+    configuredMac = randomizeNetMac();
+    await clearVmSession();
+    const valEl = body.querySelector("#ms-mac-val");
+    const descEl = body.querySelector("#ms-mac-desc");
+    if (valEl) valEl.textContent = configuredMac;
+    if (descEl) descEl.textContent = "MAC randomized, click Reboot VM to apply.";
+  });
+
+  body.querySelector("#ms-btn-check-upd").addEventListener("click", () => {
+    checkForUpdatesNow(true);
+  });
+
+  body.querySelector("#ms-btn-suspend").addEventListener("click", () => suspendVM());
 
   machineStatEls.segTheme.querySelectorAll("[data-theme]").forEach((btn) => {
     btn.addEventListener("click", () => applyTheme(btn.dataset.theme));
@@ -2487,38 +2805,13 @@ function updateMachineStats() {
 }
 
 // ==========================================================================
-// 6. Persistent BEAM Daemon & VM Lifecycle (with 4 GiB OPFS Data Disk!)
+// 6. Persistent BEAM Daemon, VM Snapshot Suspend/Resume & Lifecycle
 // ==========================================================================
-async function bootVM() {
-  const mainTerm = terminalWindows.get("terminal-main");
-  if (mainTerm) {
-    mainTerm.tabs[0].term.writeln("\x1b[1mevision.app\x1b[0m, Elixir and OpenCV 5.1.0 on WebAssembly Linux");
-    mainTerm.tabs[0].term.writeln("");
-  }
-
-  setStatus("busy", "Checking WebAssembly JSPI & WebGPU…");
-  const tCheck = performance.now();
-  const [support, hasWebGPU] = await Promise.all([checkSupport(), probeWebGPU()]);
-  const checkMs = Math.round(performance.now() - tCheck);
-
-  if (!support.ok) {
-    setStatus("error", "Browser unsupported (needs JSPI)");
-    mainTerm?.writeBootLine("ERR", `Browser unsupported: ${support.problems.join("; ")}`, checkMs);
-    return;
-  }
-  mainTerm?.writeBootLine(
-    "OK",
-    `Browser capabilities ready (JSPI + ${hasWebGPU ? `WebGPU: ${metrics.gpuAdapter}` : "WebGL2"})`,
-    checkMs
-  );
-
-  const requestedCpus = configuredCpus;
-  setStatus("busy", "Booting aarch64 Linux kernel…");
-  const tBoot = performance.now();
-
+function buildKernelOptions({ manifest, cpus, hasWebGPU, restoreSnap = null }) {
   const netSpec = configuredWispUrl
     ? {
         kind: "net",
+        mac: configuredMac,
         backend: {
           kind: "wisp",
           servers: [configuredWispUrl],
@@ -2526,48 +2819,208 @@ async function bootVM() {
         },
       }
     : undefined;
+
+  const deb = manifest.images.debian;
+  const ev = manifest.images.evision;
+  const lb = manifest.images.livebook;
+
+  const distroSpec = deb.sha256 ? { kind: "http", url: deb.url, readOnly: true, sha256: deb.sha256 } : deb.url;
+
+  return {
+    distro: distroSpec,
+    disks: [
+      {
+        kind: "http",
+        url: ev.url,
+        readOnly: true,
+      },
+      {
+        kind: "http",
+        url: lb.url,
+        readOnly: true,
+      },
+      {
+        kind: "data",
+        template: "bundled",
+        backend: "opfs",
+        name: "evision_workspace",
+        size: 4 * 1024 * 1024 * 1024, // 4 GiB sparse persistent OPFS disk
+        optional: true,
+      },
+    ],
+    memoryMiB: 2048,
+    memoryFallbackMiB: [1024, 512],
+    worker: restoreSnap ? { transferRestore: true } : true,
+    cpus,
+    shm: true,
+    camera: cameraHub.asCameraSource(),
+    vk: hasWebGPU ? { powerPreference: "high-performance" } : false,
+    gl: true,
+    va: true,
+    net: netSpec,
+    ...(restoreSnap ? { restore: restoreSnap } : {}),
+    commands: {
+      "kw-imshow": (ctx) => handleImshowCommand(ctx),
+    },
+    onProgress: (p) => {
+      if (p?.stage) setStatus("busy", restoreSnap ? `Resuming session (${p.stage})...` : `Booting Linux (${p.stage})...`);
+    },
+  };
+}
+
+async function reconnectResumedLivebook(savedMeta) {
+  if (!savedMeta?.livebookRunning || !vm) return;
+  try {
+    const res = await vm.fetch("http://127.0.0.1:8080/public/health");
+    if (res.status !== 200) return;
+
+    livebookMounted = true;
+    livebookNotebooksSynced = true;
+    if (!livebookBridge) {
+      livebookBridge = createLivebookBridge({
+        vm,
+        port: 8080,
+        iframePort: 8081,
+        basePath: "/livebook",
+        transport: livebookTransport,
+        swUrl: "/sw.js",
+        shimSourceUrl: "/bridge/ws_shim.js",
+      });
+      await livebookBridge.registerServiceWorker();
+    }
+    livebookState = "ready";
+    livebookBootSec = "resumed";
+
+    if (savedMeta.ui?.livebookOpen) {
+      openLivebookWindow(savedMeta.ui.livebookRoute || "/");
+    }
+  } catch (err) {
+    console.warn("[livebook resume]", err);
+  }
+}
+
+async function bootVM({ fresh = false } = {}) {
+  clearSuspendedToast();
+  vmSuspended = false;
+  const mainTerm = terminalWindows.get("terminal-main");
+
+  setStatus("busy", "Checking WebAssembly JSPI and WebGPU...");
+  const tCheck = performance.now();
+  const [support, hasWebGPU, appVer] = await Promise.all([
+    checkSupport(),
+    probeWebGPU(),
+    fetchAppVersion(),
+  ]);
+  const checkMs = Math.round(performance.now() - tCheck);
+  activeHasWebGPU = hasWebGPU;
+  if (appVer?.appVersion) runningAppVersion = appVer.appVersion;
+
+  if (!support.ok) {
+    setStatus("error", "Browser unsupported (needs JSPI)");
+    mainTerm?.writeBootLine("ERR", `Browser unsupported: ${support.problems.join("; ")}`, checkMs);
+    return;
+  }
+
+  const freshRequested = fresh || consumeFreshBootOnce();
   metrics.netState = configuredWispUrl ? `Wisp (${configuredWispUrl})` : "Offline";
 
+  // 1. Attempt automatic restore if a single saved VM snapshot exists locally
+  if (!freshRequested) {
+    const saved = await loadVmSession();
+    const canResume =
+      saved?.meta?.manifest?.images?.debian?.url &&
+      saved?.bytes?.byteLength > 0 &&
+      saved.meta.netEnabled === Boolean(configuredWispUrl) &&
+      saved.meta.mac === configuredMac &&
+      saved.meta.gpu === Boolean(hasWebGPU);
+
+    if (canResume) {
+      activeManifest = saved.meta.manifest;
+      setStatus("busy", "Resuming saved Linux session...");
+      const tResume = performance.now();
+      let decoded = null;
+      try {
+        decoded = decodeSnapshot(saved.bytes);
+        const opts = buildKernelOptions({
+          manifest: activeManifest,
+          cpus: saved.meta.cpus || configuredCpus,
+          hasWebGPU,
+          restoreSnap: decoded,
+        });
+        vm = await createKernel(opts);
+        decoded = null;
+
+        // Consume snapshot now that the guest will write /data again
+        await clearVmSession();
+
+        metrics.bootMs = Math.round(performance.now() - tResume);
+        const stats = vm.stats();
+        metrics.cpus = stats?.cpus || saved.meta.cpus || configuredCpus;
+        metrics.cpuLimit = stats?.cpuLimit || null;
+        metrics.storageState = "OPFS (resumed)";
+        livebookMounted = Boolean(saved.meta.livebookMounted);
+        livebookNotebooksSynced = Boolean(saved.meta.livebookNotebooksSynced);
+
+        mainTerm?.writeBootLine(
+          "OK",
+          `Resumed suspended session (${metrics.cpus} vCPU${metrics.cpus > 1 ? "s" : ""}, v${activeManifest.version})`,
+          metrics.bootMs
+        );
+
+        await startPlaygroundDaemon(mainTerm, { resumed: true, savedTtys: saved.meta.ttys || [] });
+
+        if (saved.meta.ui?.playgroundOpen) {
+          openPlaygroundWindow(saved.meta.ui.playgroundCode || null, saved.meta.ui.playgroundTitle || "Preview");
+        }
+        await reconnectResumedLivebook(saved.meta);
+
+        showNoticeToast(
+          "Session resumed",
+          `Restored VM suspended ${formatRelativeAge(saved.meta.savedAt)}.`
+        );
+        startBackgroundMaintenance();
+        setTimeout(() => checkForUpdatesNow(false), 3000);
+        return;
+      } catch (err) {
+        decoded = null;
+        console.warn("[resume failed, falling back to fresh boot]", err);
+        await clearVmSession();
+        mainTerm?.writeBootLine("INFO", `Saved snapshot could not resume (${err.message}), booting fresh`);
+      }
+    } else if (saved?.meta) {
+      await clearVmSession();
+    }
+  }
+
+  // 2. Normal fresh boot using latest R2 SemVer manifest (or fallback v1 URLs)
+  if (mainTerm) {
+    mainTerm.tabs[0].term.writeln("\x1b[1mevision.app\x1b[0m, Elixir and OpenCV 5.1.0 on WebAssembly Linux");
+    mainTerm.tabs[0].term.writeln("");
+  }
+  mainTerm?.writeBootLine(
+    "OK",
+    `Browser capabilities ready (JSPI + ${hasWebGPU ? `WebGPU: ${metrics.gpuAdapter}` : "WebGL2"})`,
+    checkMs
+  );
+
+  const fetchedManifest = await fetchImageManifest(RUNTIME_CONFIG.manifestUrl);
+  const pinned = getPinnedManifest();
+  activeManifest = fetchedManifest || pinned || buildFallbackManifest(RUNTIME_CONFIG);
+  setPinnedManifest(activeManifest);
+
+  const requestedCpus = configuredCpus;
+  setStatus("busy", "Booting aarch64 Linux kernel...");
+  const tBoot = performance.now();
+
   try {
-    vm = await createKernel({
-      distro: RUNTIME_CONFIG.distros.debian,
-      disks: [
-        {
-          kind: "http",
-          url: RUNTIME_CONFIG.distros.evision,
-          readOnly: true,
-        },
-        {
-          kind: "http",
-          url: RUNTIME_CONFIG.distros.livebook,
-          readOnly: true,
-        },
-        {
-          kind: "data",
-          template: "bundled",
-          backend: "opfs",
-          name: "evision_workspace",
-          size: 4 * 1024 * 1024 * 1024, // 4 GiB sparse persistent OPFS disk!
-          optional: true,
-        },
-      ],
-      memoryMiB: 2048,
-      memoryFallbackMiB: [1024, 512],
-      worker: true,
-      cpus: requestedCpus,
-      shm: true,
-      camera: cameraHub.asCameraSource(),
-      vk: hasWebGPU ? { powerPreference: "high-performance" } : false,
-      gl: true,
-      va: true,
-      net: netSpec,
-      commands: {
-        "kw-imshow": (ctx) => handleImshowCommand(ctx),
-      },
-      onProgress: (p) => {
-        if (p?.stage) setStatus("busy", `Booting Linux (${p.stage})…`);
-      },
-    });
+    vm = await createKernel(
+      buildKernelOptions({
+        manifest: activeManifest,
+        cpus: requestedCpus,
+        hasWebGPU,
+        restoreSnap: null,
+      })
+    );
   } catch (err) {
     setStatus("error", "Kernel boot failed");
     mainTerm?.writeBootLine("ERR", `Kernel boot failed: ${err.message}`);
@@ -2639,11 +3092,13 @@ async function bootVM() {
     mainTerm?.writeBootLine("OK", "Mounted /opt/evision (EROFS, lazy HTTP Range)", metrics.mountMs);
   }
 
-  setStatus("busy", "Warming BEAM + OpenCV 5.1.0…");
-  await startPlaygroundDaemon(mainTerm);
+  setStatus("busy", "Warming BEAM + OpenCV 5.1.0...");
+  await startPlaygroundDaemon(mainTerm, { resumed: false });
+  startBackgroundMaintenance();
+  setTimeout(() => checkForUpdatesNow(false), 3000);
 }
 
-async function startPlaygroundDaemon(mainTerm) {
+async function startPlaygroundDaemon(mainTerm, { resumed = false, savedTtys = [] } = {}) {
   const t0 = performance.now();
   daemon = await vm.spawn(
     "/opt/evision/bin/evision-elixir",
@@ -2704,21 +3159,104 @@ async function startPlaygroundDaemon(mainTerm) {
   metrics.elixir = ready.elixir;
   vmReady = true;
 
-  mainTerm?.writeBootLine(
-    "OK",
-    `Warmed BEAM OTP ${ready.otp} + Elixir ${ready.elixir} + OpenCV 5.1.0 NIF`,
-    metrics.warmupMs
-  );
-  mainTerm?.writeBootBanner();
+  if (!resumed) {
+    mainTerm?.writeBootLine(
+      "OK",
+      `Warmed BEAM OTP ${ready.otp} + Elixir ${ready.elixir} + OpenCV 5.1.0 NIF`,
+      metrics.warmupMs
+    );
+    mainTerm?.writeBootBanner();
+  }
 
+  // On resume, reattach saved detachable bash PTYs first before spawning new tabs
+  let ttyIdx = 0;
   for (const tw of terminalWindows.values()) {
-    await tw.connectAllPendingTabs();
+    for (const tab of tw.tabs) {
+      if (tab.connected) continue;
+      let attached = false;
+      if (resumed && ttyIdx < savedTtys.length) {
+        attached = await tw.attachShell(tab, savedTtys[ttyIdx++]);
+      }
+      if (!attached) {
+        await tw.connectShell(tab);
+      }
+    }
   }
 
   if (pgRunBtn) pgRunBtn.disabled = false;
   logPlayground("Ready.");
   setStatus("ready", "Ready");
   updateMachineStats();
+}
+
+async function suspendVM() {
+  if (!vm || !vmReady || suspendInProgress) return;
+  suspendInProgress = true;
+  setStatus("busy", "Saving VM snapshot locally...");
+  if (pgRunBtn) pgRunBtn.disabled = true;
+
+  const ui = persistDesktopState();
+  let savedMeta = null;
+
+  try {
+    await vm.exec("sync", [], { user: "root" }).catch(() => {});
+    await vm.snapshot({
+      commit: async (snap, signal) => {
+        const encoded = encodeSnapshot(snap);
+        const meta = {
+          version: 1,
+          cpus: metrics.cpus,
+          mac: configuredMac,
+          netEnabled: Boolean(configuredWispUrl),
+          gpu: Boolean(activeHasWebGPU),
+          manifest: activeManifest,
+          appVersion: runningAppVersion,
+          ttys: snap.ttys || [],
+          ui,
+          livebookRunning: livebookState === "ready",
+          livebookMounted,
+          livebookNotebooksSynced,
+        };
+        savedMeta = await saveVmSession(meta, encoded, signal);
+      },
+    });
+
+    // VM stopped cleanly at the committed snapshot point
+    try { livebookBridge?.destroy?.(); } catch {}
+    livebookProc = null;
+    livebookBridge = null;
+    livebookState = "idle";
+    livebookStartPromise = null;
+    if (wm.windows.has("livebook")) {
+      wm.close("livebook");
+    }
+
+    vm = null;
+    vmReady = false;
+    vmSuspended = true;
+    daemon = null;
+    daemonWriter = null;
+    pendingEvals.clear();
+    evalBusy = false;
+
+    for (const tw of terminalWindows.values()) {
+      for (const tab of tw.tabs) {
+        tab.shell = null;
+        tab.connected = false;
+        tab.term.writeln("\r\n\x1b[36m[Session suspended locally. Click Resume or reopen this tab to continue.]\x1b[0m");
+      }
+    }
+
+    setStatus("ready", "Session suspended");
+    showSuspendedToast(savedMeta);
+  } catch (err) {
+    console.error("[suspendVM]", err);
+    if (pgRunBtn) pgRunBtn.disabled = false;
+    setStatus("ready", "Ready");
+    showNoticeToast("Could not suspend session", err?.message || String(err), 6000);
+  } finally {
+    suspendInProgress = false;
+  }
 }
 
 // Serialized evaluation queue so "Run 1..N" resolves each cell cleanly in order!
@@ -2778,10 +3316,14 @@ async function resetBeamBindings() {
 }
 
 async function rebootVM() {
-  if (!vm) return;
+  if (!vm && !vmSuspended) return;
+  clearSuspendedToast();
   setStatus("busy", "Rebooting Linux VM...");
   vmReady = false;
+  vmSuspended = false;
   if (pgRunBtn) pgRunBtn.disabled = true;
+
+  await clearVmSession();
 
   // Cleanly tear down Livebook bridge & process before stopping VM
   try { livebookProc?.kill?.(); } catch {}
@@ -2797,7 +3339,7 @@ async function rebootVM() {
     wm.close("livebook");
   }
 
-  try { vm.stop(); } catch {}
+  try { vm?.stop?.(); } catch {}
   vm = null;
   daemon = null;
   daemonWriter = null;
@@ -2811,7 +3353,7 @@ async function rebootVM() {
       tab.term.clear();
     }
   }
-  await bootVM();
+  await bootVM({ fresh: true });
 }
 
 // ==========================================================================

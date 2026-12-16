@@ -13,6 +13,12 @@
 /config.js
   Cache-Control: no-cache
 
+/version.json
+  Cache-Control: no-cache
+
+/session.js
+  Cache-Control: no-cache
+
 /unkernel/dist/*.wasm
   Cache-Control: public, max-age=31536000, immutable
 

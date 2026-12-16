@@ -16,7 +16,8 @@ function isLocalHost(host) {
 const params = new URLSearchParams(location.search);
 const local = isLocalHost(location.hostname);
 
-const prodImagesBase = "https://images.evision.app/v1";
+const prodImagesOrigin = "https://images.evision.app";
+const prodImagesBase = `${prodImagesOrigin}/v1`;
 const localImagesBase = new URL("/distros", location.href).href.replace(/\/+$/, "");
 
 const imagesBase = (
@@ -24,6 +25,11 @@ const imagesBase = (
   window.__EVISION_CONFIG__?.imagesBase ||
   (local ? localImagesBase : prodImagesBase)
 ).replace(/\/+$/, "");
+
+const manifestUrl =
+  params.get("manifest") ||
+  window.__EVISION_CONFIG__?.manifestUrl ||
+  (local ? new URL("/distros/manifest.json", location.href).href : `${prodImagesOrigin}/manifest.json`);
 
 const defaultWisp = local
   ? `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.hostname}:8081/`
@@ -38,8 +44,9 @@ const cpusParam = Number(params.get("cpus"));
 
 export const RUNTIME_CONFIG = {
   isLocal: local,
-  imageVersion: "20261216-zstd22",
+  imageVersion: "1.2.0",
   imagesBase,
+  manifestUrl,
   distros: {
     debian: `${imagesBase}/debian.erofs`,
     evision: `${imagesBase}/evision-opt.erofs?v=20261216-zstd22`,
