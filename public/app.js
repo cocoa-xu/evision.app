@@ -1585,12 +1585,13 @@ function updatePlaygroundHighlight() {
 
 function syncPlaygroundScroll() {
   if (!pgEditor) return;
-  if (pgHighlightPre) {
-    pgHighlightPre.scrollTop = pgEditor.scrollTop;
-    pgHighlightPre.scrollLeft = pgEditor.scrollLeft;
+  const sl = pgEditor.scrollLeft;
+  const st = pgEditor.scrollTop;
+  if (pgHighlightCode) {
+    pgHighlightCode.style.transform = `translate3d(${-sl}px, ${-st}px, 0)`;
   }
   if (pgGutter) {
-    pgGutter.scrollTop = pgEditor.scrollTop;
+    pgGutter.style.transform = `translate3d(0, ${-st}px, 0)`;
   }
 }
 
@@ -1651,9 +1652,12 @@ function openPlaygroundWindow(initialCode = null, defaultTitle = "Preview") {
   const editorWrap = document.createElement("div");
   editorWrap.className = "pg-editor-wrap";
 
+  const gutterBox = document.createElement("div");
+  gutterBox.className = "pg-gutter";
+  gutterBox.setAttribute("aria-hidden", "true");
   pgGutter = document.createElement("div");
-  pgGutter.className = "pg-gutter";
-  pgGutter.setAttribute("aria-hidden", "true");
+  pgGutter.className = "pg-gutter-inner";
+  gutterBox.appendChild(pgGutter);
 
   const codeStage = document.createElement("div");
   codeStage.className = "pg-code-stage";
@@ -1682,7 +1686,7 @@ function openPlaygroundWindow(initialCode = null, defaultTitle = "Preview") {
 
   codeStage.appendChild(pgHighlightPre);
   codeStage.appendChild(pgEditor);
-  editorWrap.appendChild(pgGutter);
+  editorWrap.appendChild(gutterBox);
   editorWrap.appendChild(codeStage);
 
   pgConsole = document.createElement("pre");

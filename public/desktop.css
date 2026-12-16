@@ -892,6 +892,9 @@ html, body {
   white-space: pre;
   font-variant-numeric: tabular-nums;
 }
+.pg-gutter-inner {
+  will-change: transform;
+}
 .pg-code-stage {
   flex: 1 1 auto;
   min-width: 0;
@@ -916,30 +919,30 @@ html, body {
   overflow-wrap: normal;
   word-break: normal;
   box-sizing: border-box;
-  overflow: auto;
 }
 .pg-highlight {
   pointer-events: none;
   background: transparent !important;
-  overflow: scroll;
-  scrollbar-width: none;
+  overflow: hidden !important;
   z-index: 1;
 }
-.pg-highlight::-webkit-scrollbar { display: none; }
-.pg-highlight code {
-  display: inline-block;
-  min-width: 100%;
-  min-height: 100%;
+.pg-highlight code,
+.pg-highlight code.hljs {
+  display: inline-block !important;
+  overflow: visible !important;
   font-family: inherit;
   font-size: inherit;
   line-height: inherit;
   background: transparent !important;
-  padding: 0 14px 14px 0 !important;
-  white-space: pre;
+  padding: 0 !important;
+  margin: 0 !important;
+  white-space: pre !important;
+  will-change: transform;
 }
 .pg-editor {
   width: 100%;
   height: 100%;
+  overflow: auto;
   outline: none;
   resize: none;
   background: transparent;
