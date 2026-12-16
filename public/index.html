@@ -23,7 +23,15 @@
 <body>
   <canvas id="wallpaper-canvas" aria-hidden="true"></canvas>
 
-  <main id="desktop" aria-label="Evision web desktop"></main>
+  <main id="desktop" aria-label="Evision web desktop">
+    <div id="desktop-icons" class="desktop-icons" aria-label="Desktop shortcuts">
+      <button id="desktop-drive-icon" class="desktop-icon" type="button" title="Double-click to open My Drive (/home/user)">
+        <span id="desktop-drive-ico" class="desktop-icon-glyph" aria-hidden="true"></span>
+        <span class="desktop-icon-name">My Drive</span>
+        <span id="desktop-drive-sub" class="desktop-icon-sub">8 GiB</span>
+      </button>
+    </div>
+  </main>
 
   <footer id="taskbar" role="toolbar" aria-label="Taskbar">
     <div class="tb-left">
@@ -45,6 +53,10 @@
       <button id="btn-tb-livebook" class="tb-win-btn" title="Open Livebook">
         <span id="tb-ico-livebook" class="win-icon"></span>
         <span class="lbl">Livebook</span>
+      </button>
+      <button id="btn-tb-files" class="tb-win-btn" title="Open Files (My Drive)">
+        <span id="tb-ico-files" class="win-icon"></span>
+        <span class="lbl">Files</span>
       </button>
       <button id="btn-tb-new-term" class="tb-win-btn tb-hide-mobile" title="Open a new Terminal window">
         <span id="tb-ico-new-term" class="win-icon"></span>

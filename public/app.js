@@ -1,7 +1,7 @@
 // ==========================================================================
 // evision.app, Frosted-Glass Web Desktop powered by unkernel + Evision 1.2
 // Features: OTP 29 + Elixir 1.20 + OpenCV 5.1.0 + Native .livemd Stepper
-//           + 4 GiB OPFS Persistent Disk + V4L2 Camera + WebGPU + Wisp Net
+//           + 4 GiB System OPFS + 8 GiB Personal Drive + V4L2 Camera + WebGPU + Wisp Net
 // ==========================================================================
 import { checkSupport, createKernel, decodeSnapshot, encodeSnapshot } from "/unkernel/dist/web.mjs";
 import { RUNTIME_CONFIG } from "/config.js";
@@ -74,9 +74,15 @@ let metrics = {
   elixir: "1.20.5",
   cpus: configuredCpus,
   cpuLimit: null,
-  gpuAdapter: "Checking…",
-  netState: "Connecting…",
-  storageState: "Checking…",
+  gpuAdapter: "Checking...",
+  netState: "Connecting...",
+  storageState: "Checking...",
+  personalStorageState: "Checking...",
+  personalPersistent: false,
+  personalTotalBytes: 0,
+  personalUsedBytes: 0,
+  personalAvailBytes: 0,
+  personalPct: 0,
 };
 
 let currentTheme = localStorage.getItem("evision_theme") || "light";
@@ -113,6 +119,13 @@ let livebookPendingRoute = null;
 let livebookTransport = localStorage.getItem("evision_livebook_transport") || "websocket";
 let livebookRefs = null; // { stageEl, statusEl, logEl, iframe, transportSel, btnReload, btnHome, btnRestart }
 let livebookLogLines = [];
+
+// Personal Drive & Files window state
+const PERSONAL_DRIVE_ROOT = "/home/user";
+const WORKSPACE_ROOT = "/workspace";
+let filesCurrentDir = PERSONAL_DRIVE_ROOT;
+let filesRefs = null;
+let filesShmSeq = 0;
 
 // UI Refs
 let pgEditor = null;
@@ -153,6 +166,23 @@ function sniffImageMime(bytes) {
 
 function formatMB(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function formatShortDate(epochSec) {
+  if (!epochSec) return "";
+  const d = new Date(epochSec * 1000);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${months[d.getMonth()]} ${d.getDate()}, ${hh}:${mm}`;
 }
 
 function setStatus(kind, msg) {
@@ -316,6 +346,7 @@ function openLauncherMenu(x, y) {
       { label: "Notebooks", onClick: () => openTutorialWindow() },
       { label: "Playground", onClick: () => openPlaygroundWindow() },
       { label: "Livebook", onClick: () => openLivebookWindow() },
+      { label: "Files", onClick: () => openFilesWindow() },
       { label: "New Terminal", onClick: () => openExtraTerminalWindow() },
       { label: "Machine & Settings", onClick: () => openMachineWindow() },
       { sep: true },
@@ -352,11 +383,61 @@ function openLauncherMenu(x, y) {
   );
 }
 
+function syncDesktopDriveIcon() {
+  const sub = $("desktop-drive-sub");
+  const btn = $("desktop-drive-icon");
+  if (!sub || !btn) return;
+  if (metrics.personalPersistent && metrics.personalTotalBytes > 0) {
+    sub.textContent = `${formatBytes(metrics.personalUsedBytes)} / ${formatBytes(metrics.personalTotalBytes)}`;
+    btn.title = `My Drive (/home/user), ${formatBytes(metrics.personalUsedBytes)} of ${formatBytes(metrics.personalTotalBytes)} used, local OPFS`;
+  } else if (vmReady) {
+    sub.textContent = "Memory";
+    btn.title = "My Drive (/home/user), temporary memory storage (OPFS unavailable)";
+  } else {
+    sub.textContent = "8 GiB";
+    btn.title = "Double-click to open My Drive (/home/user)";
+  }
+}
+
+function initDesktopIcons() {
+  const ico = $("desktop-drive-ico");
+  const btn = $("desktop-drive-icon");
+  const desktop = $("desktop");
+  if (!btn || !ico) return;
+  ico.innerHTML = ICONS.driveLarge;
+  syncDesktopDriveIcon();
+
+  btn.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
+    btn.classList.add("selected");
+    if (e.pointerType === "touch" || wm.isMobile()) {
+      openFilesWindow(PERSONAL_DRIVE_ROOT);
+    }
+  });
+  btn.addEventListener("dblclick", (e) => {
+    e.stopPropagation();
+    btn.classList.remove("selected");
+    openFilesWindow(PERSONAL_DRIVE_ROOT);
+  });
+  btn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openFilesWindow(PERSONAL_DRIVE_ROOT);
+    }
+  });
+  desktop?.addEventListener("pointerdown", (e) => {
+    if (!btn.contains(e.target)) {
+      btn.classList.remove("selected");
+    }
+  });
+}
+
 // ---------- Taskbar & Clock ----------
 function initTaskbar() {
   $("tb-ico-tutorial").innerHTML = ICONS.book;
   $("tb-ico-playground").innerHTML = ICONS.code;
   $("tb-ico-livebook").innerHTML = ICONS.livebook;
+  $("tb-ico-files").innerHTML = ICONS.folder;
   $("tb-ico-new-term").innerHTML = ICONS.plus;
   $("tb-img-ico").innerHTML = ICONS.image;
   $("tb-cam-ico").innerHTML = ICONS.camera;
@@ -370,6 +451,7 @@ function initTaskbar() {
   $("btn-tb-tutorial").addEventListener("click", () => openTutorialWindow());
   $("btn-tb-playground").addEventListener("click", () => openPlaygroundWindow());
   $("btn-tb-livebook").addEventListener("click", () => openLivebookWindow());
+  $("btn-tb-files").addEventListener("click", () => openFilesWindow());
   $("btn-tb-new-term").addEventListener("click", () => openExtraTerminalWindow());
   $("btn-tb-status").addEventListener("click", () => openMachineWindow());
   $("btn-tb-camera").addEventListener("click", () => {
@@ -403,6 +485,7 @@ function initTaskbar() {
     $("btn-tb-tutorial").style.display = wm.windows.has("tutorial") ? "none" : "inline-flex";
     $("btn-tb-playground").style.display = wm.windows.has("playground") ? "none" : "inline-flex";
     $("btn-tb-livebook").style.display = wm.windows.has("livebook") ? "none" : "inline-flex";
+    $("btn-tb-files").style.display = wm.windows.has("files") ? "none" : "inline-flex";
   };
   const origCreate = wm.createWindow.bind(wm);
   wm.createWindow = (opts) => {
@@ -741,6 +824,7 @@ class TerminalWindowController {
           HEX_HOME: "/data/hex",
           XDG_CACHE_HOME: "/data/cache",
           PYTHONX_CACHE_DIR: "/data/cache/pythonx",
+          EVISION_DRIVE: "/home/user",
           PS1: "\\[\\e[36m\\]evision\\[\\e[0m\\]:\\[\\e[34m\\]\\w\\[\\e[0m\\]\\$ ",
         },
       });
@@ -2345,6 +2429,808 @@ window.addEventListener("blur", () => {
 });
 
 // ==========================================================================
+// 4.7. Personal Drive & Files Window (8 GiB OPFS /home/user + /workspace)
+// ==========================================================================
+const PERL_LIST_DIR_SCRIPT =
+  'my $d = $ARGV[0]; opendir(my $dh, $d) or exit 2; ' +
+  'while (defined(my $n = readdir($dh))) { ' +
+  'next if $n eq "." || $n eq ".."; ' +
+  'next if $d eq "/home/user" && $n eq "lost+found"; ' +
+  'my $p = $d eq "/" ? "/$n" : "$d/$n"; ' +
+  'my @ls = lstat($p); next unless @ls; ' +
+  'my @st = (-l $p) ? stat($p) : @ls; @st = @ls unless @st; ' +
+  'my $t = (-d $p) ? "d" : "f"; ' +
+  'my $sz = $st[7] || 0; my $mt = $st[9] || 0; ' +
+  '(my $s = $n) =~ s/[\\t\\r\\n]/ /g; ' +
+  'print "$t\\t$sz\\t$mt\\t$s\\n"; } closedir($dh);';
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|gif)$/i;
+const CODE_EXT_RE = /\.(exs?|livemd|py|sh|json|toml|md|txt|ya?ml)$/i;
+
+function normalizeGuestPath(p) {
+  if (!p) return PERSONAL_DRIVE_ROOT;
+  let clean = String(p).replace(/\/+/g, "/");
+  if (clean.length > 1 && clean.endsWith("/")) clean = clean.slice(0, -1);
+  if (clean === "/workspace/my-files" || clean === "/my-files") return PERSONAL_DRIVE_ROOT;
+  if (clean.startsWith("/workspace/my-files/")) {
+    return PERSONAL_DRIVE_ROOT + clean.slice("/workspace/my-files".length);
+  }
+  if (clean.startsWith("/my-files/")) {
+    return PERSONAL_DRIVE_ROOT + clean.slice("/my-files".length);
+  }
+  return clean.startsWith("/") ? clean : `${PERSONAL_DRIVE_ROOT}/${clean}`;
+}
+
+function parentGuestPath(p) {
+  const norm = normalizeGuestPath(p);
+  if (norm === "/" || norm === PERSONAL_DRIVE_ROOT || norm === WORKSPACE_ROOT) return norm;
+  const idx = norm.lastIndexOf("/");
+  if (idx <= 0) return "/";
+  return norm.slice(0, idx);
+}
+
+function joinGuestPath(dir, name) {
+  const base = normalizeGuestPath(dir);
+  return base === "/" ? `/${name}` : `${base}/${name}`;
+}
+
+function parsePersonalDfLine(line) {
+  const m = String(line || "").match(/PERSONAL_OK\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%/);
+  if (!m) return false;
+  metrics.personalPersistent = true;
+  metrics.personalTotalBytes = Number(m[1]) || 0;
+  metrics.personalUsedBytes = Number(m[2]) || 0;
+  metrics.personalAvailBytes = Number(m[3]) || 0;
+  metrics.personalPct = Number(m[4]) || 0;
+  metrics.personalStorageState = `${formatBytes(metrics.personalUsedBytes)} / ${formatBytes(metrics.personalTotalBytes)} (OPFS)`;
+  return true;
+}
+
+async function refreshPersonalDriveStats() {
+  if (!vm || !vmReady) return;
+  try {
+    const res = await vm.exec(
+      "sh",
+      [
+        "-c",
+        'if mountpoint -q /home/user; then echo "PERSONAL_OK $(df -B1 /home/user | awk \'NR==2{print $2,$3,$4,$5}\')"; else echo "PERSONAL_TMPFS"; fi',
+      ],
+      { user: "root" }
+    );
+    const out = (res.stdout || "").trim();
+    if (!parsePersonalDfLine(out)) {
+      metrics.personalPersistent = false;
+      metrics.personalTotalBytes = 0;
+      metrics.personalUsedBytes = 0;
+      metrics.personalAvailBytes = 0;
+      metrics.personalPct = 0;
+      metrics.personalStorageState = "Memory (/home/user)";
+    }
+  } catch {}
+  syncDesktopDriveIcon();
+  syncFilesMeterUI();
+  updateMachineStats();
+}
+
+function syncFilesMeterUI() {
+  if (!filesRefs) return;
+  if (metrics.personalPersistent && metrics.personalTotalBytes > 0) {
+    const pct = Math.max(
+      metrics.personalUsedBytes > 0 ? 1 : 0,
+      Math.min(100, (metrics.personalUsedBytes / metrics.personalTotalBytes) * 100)
+    );
+    filesRefs.meterFillEl.style.width = `${pct.toFixed(1)}%`;
+    filesRefs.meterTextEl.textContent = `${formatBytes(metrics.personalUsedBytes)} / ${formatBytes(metrics.personalTotalBytes)}, local OPFS`;
+  } else if (vmReady) {
+    filesRefs.meterFillEl.style.width = "0%";
+    filesRefs.meterTextEl.textContent = "Memory storage (OPFS unavailable)";
+  } else {
+    filesRefs.meterFillEl.style.width = "0%";
+    filesRefs.meterTextEl.textContent = "Mounting drive...";
+  }
+}
+
+async function listGuestDirectory(dir) {
+  if (!vm || !vmReady) return [];
+  const res = await vm.exec("perl", ["-e", PERL_LIST_DIR_SCRIPT, "--", dir], { user: "root" });
+  if ((res.exitCode ?? res.code) !== 0) {
+    throw new Error((res.stderr || "Could not read directory").trim());
+  }
+  const entries = [];
+  for (const line of (res.stdout || "").split("\n")) {
+    if (!line) continue;
+    const parts = line.split("\t");
+    if (parts.length < 4) continue;
+    const [type, sizeStr, mtimeStr, ...rest] = parts;
+    const name = rest.join("\t");
+    entries.push({
+      type,
+      size: Number(sizeStr) || 0,
+      mtime: Number(mtimeStr) || 0,
+      name,
+    });
+  }
+  entries.sort((a, b) => {
+    if (a.type !== b.type) return a.type === "d" ? -1 : 1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  });
+  return entries;
+}
+
+async function readGuestFileBytes(fullPath) {
+  if (!vm || !vmReady) throw new Error("Linux VM is not ready.");
+  const shmName = `ev_read_${Date.now()}_${++filesShmSeq}.bin`;
+  const cp = await vm.exec("cp", ["--", fullPath, `/dev/shm/${shmName}`], { user: "root" });
+  if ((cp.exitCode ?? cp.code) !== 0) {
+    throw new Error((cp.stderr || "Failed to read file").trim());
+  }
+  try {
+    const shmFile = await vm.shm.open(shmName);
+    try {
+      const data = await shmFile.read();
+      return new Uint8Array(data);
+    } finally {
+      if (typeof shmFile.close === "function") {
+        try { await shmFile.close(); } catch {}
+      }
+    }
+  } finally {
+    vm.exec("rm", ["-f", "--", `/dev/shm/${shmName}`], { user: "root" }).catch(() => {});
+  }
+}
+
+async function writeGuestFileBytes(destPath, bytes) {
+  if (!vm || !vmReady) throw new Error("Linux VM is not ready.");
+  const shmName = `ev_up_${Date.now()}_${++filesShmSeq}.bin`;
+  const shmFile = await vm.shm.create(shmName, bytes.length);
+  try {
+    const chunkSize = 2 * 1024 * 1024;
+    for (let off = 0; off < bytes.length; off += chunkSize) {
+      await shmFile.write(off, bytes.subarray(off, Math.min(bytes.length, off + chunkSize)));
+    }
+  } finally {
+    if (typeof shmFile.close === "function") {
+      try { await shmFile.close(); } catch {}
+    }
+  }
+  try {
+    const mv = await vm.exec("mv", ["-f", "--", `/dev/shm/${shmName}`, destPath], { user: "root" });
+    if ((mv.exitCode ?? mv.code) !== 0) {
+      throw new Error((mv.stderr || "Failed to save file").trim());
+    }
+  } finally {
+    vm.exec("rm", ["-f", "--", `/dev/shm/${shmName}`], { user: "root" }).catch(() => {});
+  }
+}
+
+async function uploadFilesToDir(fileList, targetDir) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  if (!vm || !vmReady) {
+    showNoticeToast("Linux VM is starting", "Please wait until the drive finishes mounting.");
+    return;
+  }
+
+  let saved = 0;
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const safeName = (file.name || "upload.bin").replace(/[\/\0]/g, "_").trim() || "upload.bin";
+    const dest = joinGuestPath(targetDir, safeName);
+    if (filesRefs) {
+      filesRefs.statusEl.textContent = `Uploading ${safeName} (${i + 1}/${files.length}, ${formatBytes(file.size)})...`;
+    }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await writeGuestFileBytes(dest, bytes);
+      saved += 1;
+    } catch (err) {
+      showNoticeToast(`Upload failed for ${safeName}`, err?.message || String(err), 5000);
+    }
+  }
+
+  await vm.exec("sync", [], { user: "root" }).catch(() => {});
+  await refreshPersonalDriveStats();
+  await refreshFilesWindow();
+  if (saved > 0) {
+    showNoticeToast(
+      "Files saved",
+      `Saved ${saved} file${saved > 1 ? "s" : ""} to ${targetDir}.`,
+      3200
+    );
+  }
+}
+
+async function downloadGuestFile(fullPath, fileName) {
+  if (!vm || !vmReady) return;
+  if (filesRefs) filesRefs.statusEl.textContent = `Preparing ${fileName}...`;
+  try {
+    const bytes = await readGuestFileBytes(fullPath);
+    const blob = new Blob([bytes], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    if (filesRefs) filesRefs.statusEl.textContent = `Downloaded ${fileName} (${formatBytes(bytes.length)})`;
+  } catch (err) {
+    showNoticeToast("Download failed", err?.message || String(err), 5000);
+    if (filesRefs) filesRefs.statusEl.textContent = "Download failed";
+  }
+}
+
+async function openGuestFileEntry(entry, fullPath) {
+  if (entry.type === "d") {
+    filesCurrentDir = normalizeGuestPath(fullPath);
+    await refreshFilesWindow();
+    return;
+  }
+
+  if (IMAGE_EXT_RE.test(entry.name)) {
+    if (entry.size > 32 * 1024 * 1024) {
+      await downloadGuestFile(fullPath, entry.name);
+      return;
+    }
+    if (filesRefs) filesRefs.statusEl.textContent = `Opening ${entry.name}...`;
+    try {
+      const bytes = await readGuestFileBytes(fullPath);
+      const mime = sniffImageMime(bytes);
+      await showImshowWindow({ title: entry.name, bytes, mime, shape: "", matType: "" });
+      if (filesRefs) filesRefs.statusEl.textContent = `Opened ${entry.name}`;
+    } catch (err) {
+      showNoticeToast("Could not open image", err?.message || String(err), 5000);
+    }
+    return;
+  }
+
+  if (entry.name.toLowerCase().endsWith(".livemd")) {
+    openLivebookWindow(`/open?path=${encodeURIComponent(fullPath)}`);
+    return;
+  }
+
+  if (/\.(exs?)$/i.test(entry.name) && entry.size <= 2 * 1024 * 1024) {
+    try {
+      const bytes = await readGuestFileBytes(fullPath);
+      const text = new TextDecoder().decode(bytes);
+      openPlaygroundWindow(text, entry.name);
+    } catch (err) {
+      showNoticeToast("Could not open file", err?.message || String(err), 5000);
+    }
+    return;
+  }
+
+  await downloadGuestFile(fullPath, entry.name);
+}
+
+function hideFilesInlineBar() {
+  if (!filesRefs) return;
+  filesRefs.inlineBar.className = "files-inline-bar";
+  filesRefs.inlineBar.innerHTML = "";
+}
+
+function showNewFolderBar() {
+  if (!filesRefs || !vmReady) return;
+  const bar = filesRefs.inlineBar;
+  bar.className = "files-inline-bar open";
+  bar.innerHTML = "";
+
+  const label = document.createElement("span");
+  label.style.fontWeight = "600";
+  label.textContent = "New folder:";
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.placeholder = "folder-name";
+
+  const btnCreate = document.createElement("button");
+  btnCreate.className = "btn primary sm";
+  btnCreate.textContent = "Create";
+
+  const btnCancel = document.createElement("button");
+  btnCancel.className = "btn subtle sm";
+  btnCancel.textContent = "Cancel";
+
+  const submit = async () => {
+    const raw = input.value.trim();
+    if (!raw || raw === "." || raw === ".." || raw.includes("/") || raw.includes("\0")) {
+      input.focus();
+      return;
+    }
+    const target = joinGuestPath(filesCurrentDir, raw);
+    hideFilesInlineBar();
+    const res = await vm.exec("mkdir", ["-p", "--", target], { user: "root" });
+    if ((res.exitCode ?? res.code) !== 0) {
+      showNoticeToast("Could not create folder", (res.stderr || "Permission denied").trim(), 4500);
+    } else {
+      await vm.exec("sync", [], { user: "root" }).catch(() => {});
+    }
+    await refreshPersonalDriveStats();
+    await refreshFilesWindow();
+  };
+
+  btnCreate.addEventListener("click", submit);
+  btnCancel.addEventListener("click", hideFilesInlineBar);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submit();
+    else if (e.key === "Escape") hideFilesInlineBar();
+  });
+
+  bar.appendChild(label);
+  bar.appendChild(input);
+  bar.appendChild(btnCreate);
+  bar.appendChild(btnCancel);
+  input.focus();
+}
+
+function showDeleteConfirmBar(entry, fullPath) {
+  if (!filesRefs || !vmReady) return;
+  if (fullPath === "/" || fullPath === PERSONAL_DRIVE_ROOT || fullPath === WORKSPACE_ROOT) return;
+
+  const bar = filesRefs.inlineBar;
+  bar.className = "files-inline-bar open danger";
+  bar.innerHTML = "";
+
+  const msg = document.createElement("span");
+  msg.style.cssText = "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+  msg.textContent = `Delete ${entry.type === "d" ? "folder" : "file"} "${entry.name}"?`;
+
+  const btnDel = document.createElement("button");
+  btnDel.className = "btn sm";
+  btnDel.style.cssText = "background:var(--red);border-color:var(--red);color:#fff;font-weight:600;";
+  btnDel.textContent = "Delete";
+
+  const btnCancel = document.createElement("button");
+  btnCancel.className = "btn subtle sm";
+  btnCancel.textContent = "Cancel";
+
+  btnDel.addEventListener("click", async () => {
+    hideFilesInlineBar();
+    const res = await vm.exec("rm", ["-rf", "--", fullPath], { user: "root" });
+    if ((res.exitCode ?? res.code) !== 0) {
+      showNoticeToast("Delete failed", (res.stderr || "Could not delete item").trim(), 4500);
+    } else {
+      await vm.exec("sync", [], { user: "root" }).catch(() => {});
+    }
+    await refreshPersonalDriveStats();
+    await refreshFilesWindow();
+  });
+  btnCancel.addEventListener("click", hideFilesInlineBar);
+
+  bar.appendChild(msg);
+  bar.appendChild(btnDel);
+  bar.appendChild(btnCancel);
+}
+
+function renderFilesBreadcrumbs() {
+  if (!filesRefs) return;
+  const dir = normalizeGuestPath(filesCurrentDir);
+  const inDrive = dir === PERSONAL_DRIVE_ROOT || dir.startsWith(PERSONAL_DRIVE_ROOT + "/");
+  const inWorkspace = dir === WORKSPACE_ROOT || dir.startsWith(WORKSPACE_ROOT + "/");
+
+  filesRefs.btnRootDrive.classList.toggle("active", inDrive);
+  filesRefs.btnRootWorkspace.classList.toggle("active", inWorkspace);
+  filesRefs.btnUp.disabled = dir === PERSONAL_DRIVE_ROOT || dir === WORKSPACE_ROOT || dir === "/";
+  filesRefs.dropHintEl.textContent = `Drop files to save into ${dir}`;
+
+  const crumbsEl = filesRefs.crumbsEl;
+  crumbsEl.innerHTML = "";
+
+  let baseRoot = "/";
+  let baseLabel = "/";
+  let rel = dir.slice(1);
+  if (inDrive) {
+    baseRoot = PERSONAL_DRIVE_ROOT;
+    baseLabel = "My Drive";
+    rel = dir.slice(PERSONAL_DRIVE_ROOT.length).replace(/^\/+/, "");
+  } else if (inWorkspace) {
+    baseRoot = WORKSPACE_ROOT;
+    baseLabel = "Workspace";
+    rel = dir.slice(WORKSPACE_ROOT.length).replace(/^\/+/, "");
+  }
+
+  const segs = rel ? rel.split("/").filter(Boolean) : [];
+  const makeCrumb = (label, targetPath, isCurrent) => {
+    const b = document.createElement("button");
+    b.className = "files-crumb" + (isCurrent ? " current" : "");
+    b.type = "button";
+    b.textContent = label;
+    b.title = targetPath;
+    b.addEventListener("click", () => {
+      filesCurrentDir = targetPath;
+      hideFilesInlineBar();
+      refreshFilesWindow();
+    });
+    return b;
+  };
+
+  crumbsEl.appendChild(makeCrumb(baseLabel, baseRoot, segs.length === 0));
+  let acc = baseRoot;
+  segs.forEach((seg, idx) => {
+    const sep = document.createElement("span");
+    sep.className = "files-crumb-sep";
+    sep.textContent = "/";
+    crumbsEl.appendChild(sep);
+    acc = joinGuestPath(acc, seg);
+    crumbsEl.appendChild(makeCrumb(seg, acc, idx === segs.length - 1));
+  });
+}
+
+async function refreshFilesWindow() {
+  if (!filesRefs) return;
+  const dir = normalizeGuestPath(filesCurrentDir);
+  filesCurrentDir = dir;
+  renderFilesBreadcrumbs();
+  syncFilesMeterUI();
+
+  if (!vm || !vmReady) {
+    filesRefs.stageEl.innerHTML = `
+      <div class="files-empty">
+        <div class="files-empty-ico">${ICONS.driveLarge}</div>
+        <h3>Mounting personal drive</h3>
+        <p>Waiting for Linux to finish mounting your 8 GiB local OPFS drive at /home/user.</p>
+      </div>
+    `;
+    filesRefs.statusEl.textContent = "Waiting for VM...";
+    return;
+  }
+
+  let entries;
+  try {
+    entries = await listGuestDirectory(dir);
+  } catch (err) {
+    filesRefs.stageEl.innerHTML = `
+      <div class="files-empty">
+        <h3>Could not open ${escapeHtml(dir)}</h3>
+        <p>${escapeHtml(err?.message || String(err))}</p>
+      </div>
+    `;
+    filesRefs.statusEl.textContent = "Error reading directory";
+    return;
+  }
+
+  if (!entries.length) {
+    const isPersonal = dir === PERSONAL_DRIVE_ROOT || dir.startsWith(PERSONAL_DRIVE_ROOT + "/");
+    filesRefs.stageEl.innerHTML = `
+      <div class="files-empty">
+        <div class="files-empty-ico">${ICONS.driveLarge}</div>
+        <h3>${isPersonal ? "Your personal drive is empty" : "This folder is empty"}</h3>
+        <p>${
+          isPersonal
+            ? "Drop files here or click Upload. Everything in /home/user is saved locally in your browser (8 GiB sparse OPFS) and persists across reloads and system updates."
+            : "Drop files here or click Upload to add files to this directory."
+        }</p>
+        <button class="btn primary sm" id="files-empty-upload">${ICONS.upload}<span>Upload Files</span></button>
+      </div>
+    `;
+    filesRefs.stageEl.querySelector("#files-empty-upload")?.addEventListener("click", () => {
+      filesRefs?.uploadInput?.click();
+    });
+    filesRefs.statusEl.textContent = "0 items";
+    return;
+  }
+
+  const table = document.createElement("table");
+  table.className = "files-table";
+  table.innerHTML = `
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th style="width:92px;">Size</th>
+        <th class="files-date-col" style="width:128px;">Modified</th>
+        <th style="width:98px;text-align:right;">Actions</th>
+      </tr>
+    </thead>
+  `;
+  const tbody = document.createElement("tbody");
+
+  for (const entry of entries) {
+    const fullPath = joinGuestPath(dir, entry.name);
+    const tr = document.createElement("tr");
+    tr.className = "files-row";
+
+    let icoHtml = ICONS.file;
+    let icoClass = "files-ico";
+    if (entry.type === "d") {
+      icoHtml = ICONS.folder;
+      icoClass = "files-ico dir";
+    } else if (IMAGE_EXT_RE.test(entry.name)) {
+      icoHtml = ICONS.image;
+      icoClass = "files-ico img";
+    } else if (CODE_EXT_RE.test(entry.name)) {
+      icoHtml = ICONS.code;
+      icoClass = "files-ico code";
+    }
+
+    const tdName = document.createElement("td");
+    tdName.innerHTML =
+      `<div class="files-name-cell">` +
+      `<span class="${icoClass}">${icoHtml}</span>` +
+      `<span class="files-name-text" title="${escapeHtml(fullPath)}">${escapeHtml(entry.name)}</span>` +
+      `</div>`;
+
+    const tdSize = document.createElement("td");
+    tdSize.className = "files-size-cell";
+    tdSize.textContent = entry.type === "d" ? "Folder" : formatBytes(entry.size);
+
+    const tdDate = document.createElement("td");
+    tdDate.className = "files-date-cell files-date-col";
+    tdDate.textContent = formatShortDate(entry.mtime);
+
+    const tdActions = document.createElement("td");
+    tdActions.className = "files-actions-cell";
+    const btnGrp = document.createElement("div");
+    btnGrp.className = "files-row-btns";
+
+    const btnCopy = document.createElement("button");
+    btnCopy.className = "files-row-btn";
+    btnCopy.type = "button";
+    btnCopy.title = `Copy path (${fullPath})`;
+    btnCopy.innerHTML = ICONS.copy;
+    btnCopy.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(fullPath);
+        if (filesRefs) filesRefs.statusEl.textContent = `Copied ${fullPath}`;
+      } catch {}
+    });
+    btnGrp.appendChild(btnCopy);
+
+    if (entry.type !== "d") {
+      const btnDl = document.createElement("button");
+      btnDl.className = "files-row-btn";
+      btnDl.type = "button";
+      btnDl.title = `Download ${entry.name}`;
+      btnDl.innerHTML = ICONS.download;
+      btnDl.addEventListener("click", (e) => {
+        e.stopPropagation();
+        downloadGuestFile(fullPath, entry.name);
+      });
+      btnGrp.appendChild(btnDl);
+    }
+
+    const btnDel = document.createElement("button");
+    btnDel.className = "files-row-btn danger";
+    btnDel.type = "button";
+    btnDel.title = `Delete ${entry.name}`;
+    btnDel.innerHTML = ICONS.trash;
+    btnDel.addEventListener("click", (e) => {
+      e.stopPropagation();
+      showDeleteConfirmBar(entry, fullPath);
+    });
+    btnGrp.appendChild(btnDel);
+
+    tdActions.appendChild(btnGrp);
+    tr.appendChild(tdName);
+    tr.appendChild(tdSize);
+    tr.appendChild(tdDate);
+    tr.appendChild(tdActions);
+
+    tr.addEventListener("dblclick", () => openGuestFileEntry(entry, fullPath));
+    tr.addEventListener("click", () => {
+      if (wm.isMobile()) openGuestFileEntry(entry, fullPath);
+    });
+
+    tbody.appendChild(tr);
+  }
+
+  table.appendChild(tbody);
+  filesRefs.stageEl.innerHTML = "";
+  filesRefs.stageEl.appendChild(table);
+  filesRefs.statusEl.textContent = `${entries.length} item${entries.length === 1 ? "" : "s"}`;
+}
+
+function openFilesWindow(initialDir = null) {
+  if (initialDir) {
+    filesCurrentDir = normalizeGuestPath(initialDir);
+  }
+  if (wm.windows.has("files")) {
+    wm.focus("files");
+    refreshPersonalDriveStats();
+    refreshFilesWindow();
+    return;
+  }
+
+  const wrap = document.createElement("div");
+  wrap.className = "files-body";
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "files-toolbar";
+
+  const roots = document.createElement("div");
+  roots.className = "files-roots";
+
+  const btnRootDrive = document.createElement("button");
+  btnRootDrive.className = "files-root-btn";
+  btnRootDrive.type = "button";
+  btnRootDrive.innerHTML = `${ICONS.drive}<span>My Drive</span>`;
+  btnRootDrive.title = "Personal 8 GiB OPFS partition (/home/user)";
+  btnRootDrive.addEventListener("click", () => {
+    filesCurrentDir = PERSONAL_DRIVE_ROOT;
+    hideFilesInlineBar();
+    refreshFilesWindow();
+  });
+
+  const btnRootWorkspace = document.createElement("button");
+  btnRootWorkspace.className = "files-root-btn";
+  btnRootWorkspace.type = "button";
+  btnRootWorkspace.innerHTML = `${ICONS.folder}<span>Workspace</span>`;
+  btnRootWorkspace.title = "System & tutorial workspace (/workspace)";
+  btnRootWorkspace.addEventListener("click", () => {
+    filesCurrentDir = WORKSPACE_ROOT;
+    hideFilesInlineBar();
+    refreshFilesWindow();
+  });
+
+  roots.appendChild(btnRootDrive);
+  roots.appendChild(btnRootWorkspace);
+
+  const actions = document.createElement("div");
+  actions.className = "files-actions";
+
+  const uploadInput = document.createElement("input");
+  uploadInput.type = "file";
+  uploadInput.multiple = true;
+  uploadInput.style.display = "none";
+  uploadInput.addEventListener("change", () => {
+    if (uploadInput.files?.length) {
+      uploadFilesToDir(uploadInput.files, filesCurrentDir);
+      uploadInput.value = "";
+    }
+  });
+
+  const btnUpload = document.createElement("button");
+  btnUpload.className = "btn primary sm";
+  btnUpload.type = "button";
+  btnUpload.innerHTML = `${ICONS.upload}<span>Upload</span>`;
+  btnUpload.addEventListener("click", () => uploadInput.click());
+
+  const btnNewFolder = document.createElement("button");
+  btnNewFolder.className = "btn sm";
+  btnNewFolder.type = "button";
+  btnNewFolder.innerHTML = `${ICONS.folderPlus}<span>New Folder</span>`;
+  btnNewFolder.addEventListener("click", () => showNewFolderBar());
+
+  const btnRefresh = document.createElement("button");
+  btnRefresh.className = "btn sm";
+  btnRefresh.type = "button";
+  btnRefresh.title = "Refresh directory";
+  btnRefresh.innerHTML = ICONS.refresh;
+  btnRefresh.addEventListener("click", () => {
+    refreshPersonalDriveStats();
+    refreshFilesWindow();
+  });
+
+  actions.appendChild(uploadInput);
+  actions.appendChild(btnUpload);
+  actions.appendChild(btnNewFolder);
+  actions.appendChild(btnRefresh);
+
+  toolbar.appendChild(roots);
+  toolbar.appendChild(actions);
+
+  const pathbar = document.createElement("div");
+  pathbar.className = "files-pathbar";
+
+  const btnUp = document.createElement("button");
+  btnUp.className = "btn sm";
+  btnUp.type = "button";
+  btnUp.title = "Go to parent folder";
+  btnUp.innerHTML = ICONS.arrowUp;
+  btnUp.addEventListener("click", () => {
+    filesCurrentDir = parentGuestPath(filesCurrentDir);
+    hideFilesInlineBar();
+    refreshFilesWindow();
+  });
+
+  const crumbsEl = document.createElement("div");
+  crumbsEl.className = "files-crumbs";
+
+  pathbar.appendChild(btnUp);
+  pathbar.appendChild(crumbsEl);
+
+  const inlineBar = document.createElement("div");
+  inlineBar.className = "files-inline-bar";
+
+  const stageEl = document.createElement("div");
+  stageEl.className = "files-stage";
+
+  const dropOverlay = document.createElement("div");
+  dropOverlay.className = "files-drop-overlay";
+  const dropHintEl = document.createElement("span");
+  dropHintEl.textContent = `Drop files to save into ${filesCurrentDir}`;
+  dropOverlay.innerHTML = ICONS.upload;
+  dropOverlay.appendChild(dropHintEl);
+
+  // Drag-and-drop upload onto Files window
+  let dragDepth = 0;
+  wrap.addEventListener("dragenter", (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepth += 1;
+    wrap.classList.add("drag-over");
+  });
+  wrap.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  });
+  wrap.addEventListener("dragleave", (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) wrap.classList.remove("drag-over");
+  });
+  wrap.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    wrap.classList.remove("drag-over");
+    if (e.dataTransfer?.files?.length) {
+      uploadFilesToDir(e.dataTransfer.files, filesCurrentDir);
+    }
+  });
+
+  wrap.appendChild(toolbar);
+  wrap.appendChild(pathbar);
+  wrap.appendChild(inlineBar);
+  wrap.appendChild(stageEl);
+  wrap.appendChild(dropOverlay);
+
+  const footer = document.createElement("div");
+  const statusEl = document.createElement("span");
+  statusEl.textContent = "Loading...";
+
+  const meterWrap = document.createElement("div");
+  meterWrap.className = "files-meter-wrap";
+  const meter = document.createElement("div");
+  meter.className = "files-meter";
+  const meterFillEl = document.createElement("div");
+  meterFillEl.className = "files-meter-fill";
+  meter.appendChild(meterFillEl);
+  const meterTextEl = document.createElement("span");
+  meterTextEl.textContent = "8 GiB OPFS";
+  meterWrap.appendChild(meter);
+  meterWrap.appendChild(meterTextEl);
+
+  footer.appendChild(statusEl);
+  footer.appendChild(meterWrap);
+
+  filesRefs = {
+    btnRootDrive,
+    btnRootWorkspace,
+    btnUp,
+    crumbsEl,
+    inlineBar,
+    stageEl,
+    statusEl,
+    meterFillEl,
+    meterTextEl,
+    dropHintEl,
+    uploadInput,
+  };
+
+  wm.createWindow({
+    id: "files",
+    title: "Files",
+    shortTitle: "Files",
+    icon: ICONS.folder,
+    closable: true,
+    w: 680,
+    h: 500,
+    minW: 400,
+    minH: 320,
+    contentEl: wrap,
+    footerEl: footer,
+    onClose: () => {
+      filesRefs = null;
+    },
+  });
+
+  refreshPersonalDriveStats();
+  refreshFilesWindow();
+}
+
+// ==========================================================================
 // 4.8. Desktop UI State, Floating Toasts & Non-Intrusive Update Checks
 // ==========================================================================
 function ensureToastStack() {
@@ -2425,7 +3311,7 @@ function showUpdateToast({ targetLabel, latestManifest, latestAppVersion, notes 
       <span class="toast-badge">${escapeHtml(targetLabel)}</span>
     </div>
     <div class="toast-desc">
-      ${escapeHtml(notes || "A newer system release is available.")} Your /workspace files stay intact.
+      ${escapeHtml(notes || "A newer system release is available.")} Your /workspace and /home/user files stay intact.
     </div>
     <div class="toast-actions">
       <button class="btn subtle sm" id="toast-btn-later">Later</button>
@@ -2466,6 +3352,8 @@ function captureUiState() {
     livebookOpen: wm.windows.has("livebook"),
     livebookRoute: getCurrentLivebookRoute(),
     livebookRunning: livebookState === "ready",
+    filesOpen: wm.windows.has("files"),
+    filesDir: filesCurrentDir,
   };
 }
 
@@ -2518,16 +3406,18 @@ async function checkForUpdatesNow(manual = false) {
   const appChanged = Boolean(latestApp?.appVersion && runningAppVersion && latestApp.appVersion !== runningAppVersion);
 
   if (imgChanged || appChanged) {
-    const ver = latestManifest?.version || latestApp?.appVersion || "new";
+    const ver = (imgChanged ? latestManifest?.version : latestApp?.appVersion) || latestApp?.appVersion || "new";
     if (manual) dismissedUpdateKey = null;
     showUpdateToast({
       targetLabel: `v${ver}`,
       latestManifest: latestManifest || activeManifest,
       latestAppVersion: latestApp?.appVersion || runningAppVersion,
-      notes: latestManifest?.notes || "A newer version of Evision Playground is ready.",
+      notes: imgChanged
+        ? latestManifest?.notes || "A newer system release is available."
+        : "A newer version of Evision Playground is ready.",
     });
   } else if (manual) {
-    showNoticeToast("Up to date", `Running version ${activeManifest?.version || runningAppVersion}.`);
+    showNoticeToast("Up to date", `Running version ${runningAppVersion || activeManifest?.version}.`);
   }
 }
 
@@ -2557,12 +3447,31 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+async function clearSystemCaches() {
+  if (!vm || !vmReady) return;
+  const res = await vm.exec(
+    "sh",
+    [
+      "-c",
+      "rm -rf /data/mix/* /data/hex/* /data/cache/* && mkdir -p /data/mix /data/hex /data/cache/pythonx && sync",
+    ],
+    { user: "root" }
+  );
+  if ((res.exitCode ?? res.code) === 0) {
+    showNoticeToast("Caches cleared", "Mix, Hex, and Pythonx caches in /data were cleared. /home/user is untouched.");
+    await refreshPersonalDriveStats();
+  } else {
+    showNoticeToast("Could not clear caches", (res.stderr || "Unexpected error").trim(), 5000);
+  }
+}
+
 // ==========================================================================
 // 5. Machine & Desktop Settings Window
 // ==========================================================================
 function openMachineWindow() {
   if (wm.windows.has("machine")) {
     wm.focus("machine");
+    refreshPersonalDriveStats();
     updateMachineStats();
     return;
   }
@@ -2574,7 +3483,7 @@ function openMachineWindow() {
     <div>
       <div style="font-size:16px;font-weight:700;margin-bottom:3px;">Machine & Desktop</div>
       <div style="font-size:12.5px;color:var(--muted);">
-        WebAssembly aarch64 Linux telemetry, 4 GiB OPFS storage, WebGPU Vulkan bridge & Wisp networking.
+        WebAssembly aarch64 Linux telemetry, OPFS storage partitions, WebGPU Vulkan bridge, and Wisp networking.
       </div>
     </div>
 
@@ -2582,9 +3491,20 @@ function openMachineWindow() {
       <div class="stat-box"><div class="k">Guest CPUs</div><div class="v" id="ms-cpus">-</div></div>
       <div class="stat-box"><div class="k">Runtime</div><div class="v" id="ms-rt">OTP ${metrics.otp}, Elixir ${metrics.elixir}</div></div>
       <div class="stat-box"><div class="k">WebGPU / Vulkan</div><div class="v" id="ms-gpu">-</div></div>
-      <div class="stat-box"><div class="k">Persistent Disk (/workspace)</div><div class="v" id="ms-disk">-</div></div>
+      <div class="stat-box"><div class="k">System Disk (/data)</div><div class="v" id="ms-disk">-</div></div>
+      <div class="stat-box"><div class="k">Personal Drive (/home/user)</div><div class="v" id="ms-personal-disk">-</div></div>
       <div class="stat-box"><div class="k">EROFS Streamed Read</div><div class="v" id="ms-read">-</div></div>
-      <div class="stat-box"><div class="k">WASM JIT Blocks</div><div class="v" id="ms-jit">-</div></div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <div class="label">Personal Drive & System Cache</div>
+        <div class="desc">8 GiB local OPFS drive at /home/user (also linked at /workspace/my-files). Clearing caches never touches your personal drive.</div>
+      </div>
+      <div class="seg-group">
+        <button class="btn sm" id="ms-btn-open-files">Open Files</button>
+        <button class="btn sm" id="ms-btn-clear-cache">Clear Cache</button>
+      </div>
     </div>
 
     <div class="setting-row">
@@ -2676,14 +3596,17 @@ function openMachineWindow() {
     rt: body.querySelector("#ms-rt"),
     gpu: body.querySelector("#ms-gpu"),
     disk: body.querySelector("#ms-disk"),
+    personalDisk: body.querySelector("#ms-personal-disk"),
     read: body.querySelector("#ms-read"),
-    jit: body.querySelector("#ms-jit"),
     netStatus: body.querySelector("#ms-net-status"),
     segTheme: body.querySelector("#seg-theme"),
     segWp: body.querySelector("#seg-wp"),
     segCpus: body.querySelector("#seg-cpus"),
     cpuDesc: body.querySelector("#ms-cpu-desc"),
   };
+
+  body.querySelector("#ms-btn-open-files").addEventListener("click", () => openFilesWindow(PERSONAL_DRIVE_ROOT));
+  body.querySelector("#ms-btn-clear-cache").addEventListener("click", () => clearSystemCaches());
 
   machineStatEls.segCpus.querySelectorAll("[data-cpus]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2784,6 +3707,9 @@ function updateMachineStats() {
   machineStatEls.rt.textContent = `OTP ${metrics.otp}, Elixir ${metrics.elixir}`;
   machineStatEls.gpu.textContent = metrics.gpuAdapter;
   machineStatEls.disk.textContent = metrics.storageState;
+  if (machineStatEls.personalDisk) {
+    machineStatEls.personalDisk.textContent = metrics.personalStorageState;
+  }
   machineStatEls.netStatus.textContent = metrics.netState;
 
   if (vm) {
@@ -2791,9 +3717,6 @@ function updateMachineStats() {
       const s = vm.stats();
       if (s?.block) {
         machineStatEls.read.textContent = `${formatMB(s.block.bytesRead)} (${s.block.reads} ops)`;
-      }
-      if (s?.jit) {
-        machineStatEls.jit.textContent = `${s.jit.compiled.toLocaleString()} (${s.jit.failed} failed)`;
       }
       if (s?.net) {
         const tx = ((s.net.txBytes || 0) / 1024).toFixed(0);
@@ -2844,7 +3767,15 @@ function buildKernelOptions({ manifest, cpus, hasWebGPU, restoreSnap = null }) {
         template: "bundled",
         backend: "opfs",
         name: "evision_workspace",
-        size: 4 * 1024 * 1024 * 1024, // 4 GiB sparse persistent OPFS disk
+        size: 4 * 1024 * 1024 * 1024, // 4 GiB sparse persistent OPFS system/cache disk (/data)
+        optional: true,
+      },
+      {
+        kind: "data",
+        template: "bundled",
+        backend: "opfs",
+        name: "evision_personal_drive",
+        size: 8 * 1024 * 1024 * 1024, // 8 GiB sparse persistent OPFS personal drive (/home/user)
         optional: true,
       },
     ],
@@ -2928,6 +3859,7 @@ async function bootVM({ fresh = false } = {}) {
   if (!freshRequested) {
     const saved = await loadVmSession();
     const canResume =
+      saved?.meta?.version === 2 &&
       saved?.meta?.manifest?.images?.debian?.url &&
       saved?.bytes?.byteLength > 0 &&
       saved.meta.netEnabled === Boolean(configuredWispUrl) &&
@@ -2968,9 +3900,14 @@ async function bootVM({ fresh = false } = {}) {
         );
 
         await startPlaygroundDaemon(mainTerm, { resumed: true, savedTtys: saved.meta.ttys || [] });
+        await refreshPersonalDriveStats();
+        if (filesRefs) await refreshFilesWindow();
 
         if (saved.meta.ui?.playgroundOpen) {
           openPlaygroundWindow(saved.meta.ui.playgroundCode || null, saved.meta.ui.playgroundTitle || "Preview");
+        }
+        if (saved.meta.ui?.filesOpen) {
+          openFilesWindow(saved.meta.ui.filesDir || PERSONAL_DRIVE_ROOT);
         }
         await reconnectResumedLivebook(saved.meta);
 
@@ -3037,21 +3974,26 @@ async function bootVM({ fresh = false } = {}) {
     metrics.bootMs
   );
 
-  // Mount /opt/evision (EROFS /dev/wdb) AND 4 GiB OPFS data disk (/dev/wdd -> /data + /workspace).
+  // Mount /opt/evision (EROFS /dev/wdb), 4 GiB OPFS system disk (/dev/wdd -> /data),
+  // and 8 GiB OPFS personal drive (/dev/wde -> /home/user, linked at /workspace/my-files).
   // /dev/wdc (livebook-opt.erofs) is left unmounted until Livebook is opened, so 0 bytes are read at boot.
-  setStatus("busy", "Mounting /opt/evision and 4 GiB OPFS disk...");
+  setStatus("busy", "Mounting /opt/evision and OPFS drives...");
   const tMount = performance.now();
   const mnt = await vm.exec(
     "sh",
     [
       "-c",
       'set -e\n' +
-        'mkdir -p /opt/evision /opt/livebook /data\n' +
-        'mount -t erofs -o ro /dev/wdb /opt/evision\n' +
+        'mkdir -p /opt/evision /opt/livebook /data /home/user\n' +
+        'mountpoint -q /opt/evision || mount -t erofs -o ro /dev/wdb /opt/evision\n' +
         'if [ -b /dev/wdd ]; then\n' +
-        '  mount /dev/wdd /data 2>/dev/null || (command -v mkfs.ext4 >/dev/null 2>&1 && mkfs.ext4 -q -F /dev/wdd && mount /dev/wdd /data) || true\n' +
+        '  if ! mountpoint -q /data; then\n' +
+        '    o=noatime,commit=1\n' +
+        '    [ "$(cat /sys/class/block/wdd/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard\n' +
+        '    mount -t ext4 -o "$o" /dev/wdd /data 2>/dev/null || mount /dev/wdd /data 2>/dev/null || true\n' +
+        '  fi\n' +
         '  if mountpoint -q /data; then\n' +
-        '    command -v resize2fs >/dev/null 2>&1 && resize2fs /dev/wdd >/dev/null 2>&1 || true\n' +
+        '    [ -x /usr/bin/kwbox ] && /usr/bin/kwbox growfs /dev/wdd /data >/dev/null 2>&1 || true\n' +
         '    mkdir -p /data/workspace /data/mix /data/hex /data/cache/pythonx\n' +
         '    rm -rf /workspace && ln -sfn /data/workspace /workspace\n' +
         '    echo "OPFS_OK $(df -h /data | awk \'NR==2{print $2}\')"\n' +
@@ -3063,6 +4005,25 @@ async function bootVM({ fresh = false } = {}) {
         '  mkdir -p /workspace /data/mix /data/hex /data/cache/pythonx\n' +
         '  echo "TMPFS"\n' +
         'fi\n' +
+        'if [ -b /dev/wde ]; then\n' +
+        '  if ! mountpoint -q /home/user; then\n' +
+        '    o=noatime,commit=1\n' +
+        '    [ "$(cat /sys/class/block/wde/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard\n' +
+        '    mount -t ext4 -o "$o" /dev/wde /home/user 2>/dev/null || mount /dev/wde /home/user 2>/dev/null || true\n' +
+        '  fi\n' +
+        '  if mountpoint -q /home/user; then\n' +
+        '    [ -x /usr/bin/kwbox ] && /usr/bin/kwbox growfs /dev/wde /home/user >/dev/null 2>&1 || true\n' +
+        '    echo "PERSONAL_OK $(df -B1 /home/user | awk \'NR==2{print $2,$3,$4,$5}\')"\n' +
+        '  else\n' +
+        '    echo "PERSONAL_TMPFS"\n' +
+        '  fi\n' +
+        'else\n' +
+        '  echo "PERSONAL_TMPFS"\n' +
+        'fi\n' +
+        'if [ -L /workspace/my-files ] || [ ! -e /workspace/my-files ]; then\n' +
+        '  ln -sfn /home/user /workspace/my-files\n' +
+        'fi\n' +
+        'ln -sfn /home/user /my-files\n' +
         'cat > /etc/profile.d/evision.sh <<\'EOF\'\n' +
         'export PATH="/opt/evision/bin:/opt/evision/elixir/bin:/opt/evision/erlang/bin:/run/kw/bin:$PATH"\n' +
         'export ELIXIR_ERL_OPTIONS="+fnu"\n' +
@@ -3071,6 +4032,7 @@ async function bootVM({ fresh = false } = {}) {
         'export HEX_HOME="/data/hex"\n' +
         'export XDG_CACHE_HOME="/data/cache"\n' +
         'export PYTHONX_CACHE_DIR="/data/cache/pythonx"\n' +
+        'export EVISION_DRIVE="/home/user"\n' +
         'EOF\n',
     ],
     { user: "root" }
@@ -3084,7 +4046,26 @@ async function bootVM({ fresh = false } = {}) {
 
   const mntOut = (mnt.stdout || "").trim();
   const opfsMatch = mntOut.match(/OPFS_OK\s+(\S+)/);
-  if (opfsMatch) {
+  const personalOk = parsePersonalDfLine(mntOut);
+  if (!personalOk) {
+    metrics.personalPersistent = false;
+    metrics.personalTotalBytes = 0;
+    metrics.personalUsedBytes = 0;
+    metrics.personalAvailBytes = 0;
+    metrics.personalPct = 0;
+    metrics.personalStorageState = "Memory (/home/user)";
+  }
+  syncDesktopDriveIcon();
+  syncFilesMeterUI();
+
+  if (opfsMatch && personalOk) {
+    metrics.storageState = `OPFS (${opfsMatch[1]})`;
+    mainTerm?.writeBootLine(
+      "OK",
+      `Mounted /opt/evision (EROFS), /data (${opfsMatch[1]} OPFS), and /home/user (${formatBytes(metrics.personalTotalBytes)} personal drive)`,
+      metrics.mountMs
+    );
+  } else if (opfsMatch) {
     metrics.storageState = `OPFS (${opfsMatch[1]})`;
     mainTerm?.writeBootLine("OK", `Mounted /opt/evision (EROFS) + /data (${opfsMatch[1]} persistent OPFS)`, metrics.mountMs);
   } else {
@@ -3094,6 +4075,7 @@ async function bootVM({ fresh = false } = {}) {
 
   setStatus("busy", "Warming BEAM + OpenCV 5.1.0...");
   await startPlaygroundDaemon(mainTerm, { resumed: false });
+  if (filesRefs) await refreshFilesWindow();
   startBackgroundMaintenance();
   setTimeout(() => checkForUpdatesNow(false), 3000);
 }
@@ -3204,7 +4186,7 @@ async function suspendVM() {
       commit: async (snap, signal) => {
         const encoded = encodeSnapshot(snap);
         const meta = {
-          version: 1,
+          version: 2,
           cpus: metrics.cpus,
           mac: configuredMac,
           netEnabled: Boolean(configuredWispUrl),
@@ -3359,6 +4341,7 @@ async function rebootVM() {
 // ==========================================================================
 // Bootstrap Desktop
 // ==========================================================================
+initDesktopIcons();
 initTaskbar();
 applyTheme(currentTheme);
 
