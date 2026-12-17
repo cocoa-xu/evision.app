@@ -3,7 +3,7 @@
 // Features: OTP 29 + Elixir 1.20 + OpenCV 5.1.0 + Native .livemd Stepper
 //           + 4 GiB System OPFS + 8 GiB Personal Drive + V4L2 Camera + WebGPU + Wisp Net
 // ==========================================================================
-import { checkSupport, createKernel, decodeSnapshot, encodeSnapshot } from "/unkernel/dist/web.mjs";
+import { checkSupport, createKernel, decodeSnapshot, encodeSnapshot, resetDataDisk } from "/unkernel/dist/web.mjs";
 import { RUNTIME_CONFIG } from "/config.js";
 import { ICONS, WallpaperRenderer, WindowManager } from "/wm.js";
 import { NOTEBOOKS, parseLivemd, renderMarkdownWithMath, escapeHtml } from "/livemd.js";
@@ -44,6 +44,10 @@ let evalBusy = false;
 let configuredCpus =
   RUNTIME_CONFIG.cpusOverride ??
   Math.max(1, Math.min(16, Number(localStorage.getItem("evision_cpus")) || 8));
+let configuredDriveGiB = (() => {
+  const saved = Number(localStorage.getItem("evision_drive_gib"));
+  return saved === 16 || saved === 32 ? saved : 8;
+})();
 let configuredWispUrl =
   RUNTIME_CONFIG.wispOverride !== null
     ? RUNTIME_CONFIG.wispOverride
@@ -52,6 +56,10 @@ let configuredMac = getOrCreateNetMac();
 
 let activeManifest = buildFallbackManifest(RUNTIME_CONFIG);
 let runningAppVersion = RUNTIME_CONFIG.imageVersion;
+let appVersionLoaded = false;
+let hasOpfsLock = true;
+let releaseOpfsLock = null;
+let opfsLockAcquired = false;
 let activeHasWebGPU = false;
 let vmSuspended = false;
 let suspendInProgress = false;
@@ -116,6 +124,7 @@ let livebookBridge = null;
 let livebookProc = null;
 let livebookState = "idle"; // "idle" | "starting" | "ready" | "error"
 let livebookStartPromise = null;
+let livebookRecoverPromise = null;
 let livebookMounted = false;
 let livebookNotebooksSynced = false;
 let livebookBootSec = null;
@@ -197,11 +206,13 @@ function setStatus(kind, msg) {
 function getXtermTheme(theme) {
   if (theme === "dark") {
     return {
-      background: "rgba(0, 0, 0, 0)",
+      background: "#0f131d",
       foreground: "#e8eef9",
       cursor: "#60a5fa",
       cursorAccent: "#0f172a",
-      selectionBackground: "rgba(96, 165, 250, 0.32)",
+      selectionBackground: "#334155",
+      selectionInactiveBackground: "#1e293b",
+      selectionForeground: "#f8fafc",
       black: "#1e293b",
       red: "#f87171",
       green: "#4ade80",
@@ -221,11 +232,13 @@ function getXtermTheme(theme) {
     };
   }
   return {
-    background: "rgba(0, 0, 0, 0)",
+    background: "#f8fafc",
     foreground: "#141c2c",
     cursor: "#2563eb",
     cursorAccent: "#ffffff",
-    selectionBackground: "rgba(37, 99, 235, 0.22)",
+    selectionBackground: "#bfdbfe",
+    selectionInactiveBackground: "#dbeafe",
+    selectionForeground: "#0f172a",
     black: "#1e293b",
     red: "#dc2626",
     green: "#15803d",
@@ -640,7 +653,7 @@ class TerminalWindowController {
 
     const term = new window.Terminal({
       cursorBlink: true,
-      allowTransparency: true,
+      allowTransparency: false,
       fontSize: 12.8,
       lineHeight: 1.24,
       fontFamily: '"SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
@@ -2353,6 +2366,150 @@ async function syncNotebooksToWorkspace() {
   livebookNotebooksSynced = true;
 }
 
+const ENABLE_ZRAM_SWAP_CMD =
+  'if [ -b /dev/zram0 ] && ! grep -q zram0 /proc/swaps 2>/dev/null; then ' +
+  'echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true; ' +
+  'echo 1073741824 > /sys/block/zram0/disksize 2>/dev/null && mkswap /dev/zram0 >/dev/null 2>&1 && swapon /dev/zram0 >/dev/null 2>&1 || true; ' +
+  'fi\n';
+
+const PROTECT_BEAM_OOM_CMD =
+  'for p in /proc/[0-9]*; do ' +
+  '[ "$(cat "$p/comm" 2>/dev/null)" = "beam.smp" ] && echo -300 > "$p/oom_score_adj" 2>/dev/null || true; ' +
+  'done';
+
+const LIVEBOOK_STOP_CMD =
+  'touch /tmp/livebook.stop\n' +
+  'if [ -f /tmp/livebook-sup.pid ]; then\n' +
+  '  SPID=$(cat /tmp/livebook-sup.pid 2>/dev/null)\n' +
+  '  [ -n "$SPID" ] && kill "$SPID" 2>/dev/null || true\n' +
+  '  rm -f /tmp/livebook-sup.pid\n' +
+  'fi\n' +
+  'if [ -f /tmp/livebook-beam.pid ]; then\n' +
+  '  BPID=$(cat /tmp/livebook-beam.pid 2>/dev/null)\n' +
+  '  [ -n "$BPID" ] && kill "$BPID" 2>/dev/null || true\n' +
+  'fi\n' +
+  'for p in /proc/[0-9]*; do\n' +
+  '  pid="${p#/proc/}"\n' +
+  '  [ "$pid" = "$$" ] && continue\n' +
+  '  if tr "\\0" " " < "$p/cmdline" 2>/dev/null | grep -q "/opt/livebook/[r]el/"; then\n' +
+  '    kill "$pid" 2>/dev/null || true\n' +
+  '  fi\n' +
+  'done\n' +
+  'i=0\n' +
+  'while [ "$i" -lt 25 ]; do\n' +
+  '  alive=0\n' +
+  '  for p in /proc/[0-9]*; do\n' +
+  '    pid="${p#/proc/}"\n' +
+  '    [ "$pid" = "$$" ] && continue\n' +
+  '    if tr "\\0" " " < "$p/cmdline" 2>/dev/null | grep -q "/opt/livebook/[r]el/"; then\n' +
+  '      alive=1\n' +
+  '      break\n' +
+  '    fi\n' +
+  '  done\n' +
+  '  [ "$alive" -eq 0 ] && break\n' +
+  '  sleep 0.1\n' +
+  '  i=$((i+1))\n' +
+  'done\n' +
+  'rm -f /tmp/livebook-beam.pid /tmp/livebook.stop\n';
+
+async function launchLivebookSupervisor() {
+  if (!vm) return;
+  const supScript =
+    '#!/bin/sh\n' +
+    'echo $$ > /tmp/livebook-sup.pid\n' +
+    'rm -f /tmp/livebook.stop\n' +
+    'while [ ! -f /tmp/livebook.stop ]; do\n' +
+    '  /opt/livebook/bin/livebook-server >>/tmp/livebook.log 2>&1 &\n' +
+    '  LPID=$!\n' +
+    '  echo "$LPID" > /tmp/livebook-beam.pid\n' +
+    '  wait "$LPID" || true\n' +
+    '  [ -f /tmp/livebook.stop ] && break\n' +
+    '  sleep 1\n' +
+    'done\n' +
+    'rm -f /tmp/livebook-sup.pid /tmp/livebook-beam.pid\n';
+
+  await vm.exec(
+    "sh",
+    [
+      "-c",
+      `rm -f /tmp/livebook.log /tmp/livebook.stop\n` +
+        `echo '${toBase64Utf8(supScript)}' | base64 -d > /tmp/run-livebook.sh\n` +
+        `chmod +x /tmp/run-livebook.sh\n` +
+        `setsid sh /tmp/run-livebook.sh </dev/null >/dev/null 2>&1 &`,
+    ],
+    {
+      user: "root",
+      cwd: "/workspace",
+      env: {
+        HOME: "/data/livebook_home",
+        RELEASE_TMP: "/tmp/livebook_rel",
+        LIVEBOOK_PORT: "8080",
+        LIVEBOOK_IP: "127.0.0.1",
+        LIVEBOOK_IFRAME_PORT: "8081",
+        LIVEBOOK_TOKEN_ENABLED: "false",
+        LIVEBOOK_SHUTDOWN_ENABLED: "false",
+        LIVEBOOK_BASE_URL_PATH: "/livebook",
+        LIVEBOOK_IFRAME_URL: `${location.origin}/livebook/iframe/v6.html`,
+        LIVEBOOK_HOME: "/workspace",
+        LIVEBOOK_DATA_PATH: "/data/livebook_data",
+        MIX_HOME: "/data/mix",
+        HEX_HOME: "/data/hex",
+        XDG_CACHE_HOME: "/data/cache",
+        PYTHONX_CACHE_DIR: "/data/cache/pythonx",
+      },
+    }
+  );
+}
+
+async function ensureLivebookHealthy() {
+  if (!vm || !vmReady || !livebookMounted) {
+    throw new Error("Livebook is not mounted.");
+  }
+  if (livebookRecoverPromise) return livebookRecoverPromise;
+  livebookRecoverPromise = (async () => {
+    try {
+      const quick = await vm.fetch("http://127.0.0.1:8080/public/health").catch(() => null);
+      if (quick && quick.status === 200) return;
+
+      setLivebookStatus("Recovering...");
+      await vm.exec("sh", ["-c", ENABLE_ZRAM_SWAP_CMD], { user: "root" }).catch(() => {});
+
+      const supCheck = await vm.exec(
+        "sh",
+        ["-c", 'SPID=$(cat /tmp/livebook-sup.pid 2>/dev/null); [ -n "$SPID" ] && kill -0 "$SPID" 2>/dev/null && echo ALIVE || echo DEAD'],
+        { user: "root" }
+      );
+      if (!(supCheck.stdout || "").includes("ALIVE")) {
+        await vm.exec("sh", ["-c", LIVEBOOK_STOP_CMD], { user: "root" }).catch(() => {});
+        await launchLivebookSupervisor();
+      }
+
+      for (let i = 0; i < 180; i++) {
+        if (!vm) throw new Error("VM stopped during Livebook recovery.");
+        try {
+          const r = await vm.fetch("http://127.0.0.1:8080/public/health");
+          if (r.status === 200) {
+            await vm.exec("sh", ["-c", PROTECT_BEAM_OOM_CMD], { user: "root" }).catch(() => {});
+            livebookState = "ready";
+            setLivebookStatus(livebookBootSec != null ? `Ready, ${livebookBootSec} s` : "Ready");
+            return;
+          }
+        } catch {}
+        if (i === 40) {
+          // If supervisor did not recover within 10s, cleanly restart it once
+          await vm.exec("sh", ["-c", LIVEBOOK_STOP_CMD], { user: "root" }).catch(() => {});
+          await launchLivebookSupervisor();
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      throw new Error("Livebook recovery timed out.");
+    } finally {
+      livebookRecoverPromise = null;
+    }
+  })();
+  return livebookRecoverPromise;
+}
+
 async function stopLivebookServer() {
   if (livebookProc) {
     try { livebookProc.kill?.(); } catch {}
@@ -2360,11 +2517,12 @@ async function stopLivebookServer() {
   }
   if (vm) {
     try {
-      await vm.exec("sh", ["-c", "pkill -f '/opt/livebook/rel' 2>/dev/null || true"], { user: "root" });
+      await vm.exec("sh", ["-c", LIVEBOOK_STOP_CMD], { user: "root" });
     } catch {}
   }
   livebookState = "idle";
   livebookStartPromise = null;
+  livebookRecoverPromise = null;
   livebookBootSec = null;
 }
 
@@ -2428,6 +2586,7 @@ async function ensureLivebookStarted(targetRoute = LIVEBOOK_QUICKSTART_ROUTE) {
         transport: livebookTransport,
         swUrl: "/sw.js",
         shimSourceUrl: "/bridge/ws_shim.js",
+        onServerDown: () => ensureLivebookHealthy(),
       });
       await livebookBridge.registerServiceWorker();
       appendLivebookLog("Service Worker active on /livebook/*");
@@ -2440,37 +2599,14 @@ async function ensureLivebookStarted(targetRoute = LIVEBOOK_QUICKSTART_ROUTE) {
     await syncNotebooksToWorkspace();
     appendLivebookLog("Synced quickstart and CV notebooks into /workspace");
 
-    // 4. Start /opt/livebook/bin/livebook-server daemonized via setsid so it
-    // survives full VM Suspend/Resume without dying on vsock pipe reset.
+    // 4. Start /opt/livebook/bin/livebook-server under a setsid supervisor so it
+    // survives full VM Suspend/Resume and auto-recovers if BEAM exits.
     setLivebookStatus("Booting Livebook server...");
     appendLivebookLog("Starting /opt/livebook/bin/livebook-server daemon on 127.0.0.1:8080...");
     const startToken = Symbol("livebook-start");
     livebookProc = startToken;
-    await vm.exec(
-      "sh",
-      ["-c", "rm -f /tmp/livebook.log && setsid /opt/livebook/bin/livebook-server </dev/null >/tmp/livebook.log 2>&1 &"],
-      {
-        user: "root",
-        cwd: "/workspace",
-        env: {
-          HOME: "/data/livebook_home",
-          RELEASE_TMP: "/tmp/livebook_rel",
-          LIVEBOOK_PORT: "8080",
-          LIVEBOOK_IP: "127.0.0.1",
-          LIVEBOOK_IFRAME_PORT: "8081",
-          LIVEBOOK_TOKEN_ENABLED: "false",
-          LIVEBOOK_SHUTDOWN_ENABLED: "false",
-          LIVEBOOK_BASE_URL_PATH: "/livebook",
-          LIVEBOOK_IFRAME_URL: `${location.origin}/livebook/iframe/v6.html`,
-          LIVEBOOK_HOME: "/workspace",
-          LIVEBOOK_DATA_PATH: "/data/livebook_data",
-          MIX_HOME: "/data/mix",
-          HEX_HOME: "/data/hex",
-          XDG_CACHE_HOME: "/data/cache",
-          PYTHONX_CACHE_DIR: "/data/cache/pythonx",
-        },
-      }
-    );
+    await vm.exec("sh", ["-c", LIVEBOOK_STOP_CMD], { user: "root" }).catch(() => {});
+    await launchLivebookSupervisor();
 
     // 5. Poll guest health endpoint via vm.fetch() until HTTP 200
     let ready = false;
@@ -2506,6 +2642,7 @@ async function ensureLivebookStarted(targetRoute = LIVEBOOK_QUICKSTART_ROUTE) {
       throw new Error("Livebook did not respond on /public/health within 60 seconds.");
     }
 
+    await vm.exec("sh", ["-c", PROTECT_BEAM_OOM_CMD], { user: "root" }).catch(() => {});
     livebookBootSec = ((performance.now() - t0) / 1000).toFixed(1);
     livebookState = "ready";
     appendLivebookLog(`Livebook ready in ${livebookBootSec} s.`);
@@ -2914,6 +3051,144 @@ async function uploadFilesToDir(fileList, targetDir) {
   }
 }
 
+async function exportPersonalDriveTar() {
+  if (!vm || !vmReady) {
+    showNoticeToast("Linux VM is starting", "Wait until the VM finishes booting before exporting your drive.");
+    return;
+  }
+  if (filesRefs) filesRefs.statusEl.textContent = "Packing /home/user backup...";
+  const shmName = `ev_exp_${Date.now()}_${++filesShmSeq}.tar.gz`;
+  try {
+    await vm.exec("sync", [], { user: "root" }).catch(() => {});
+    const tar = await vm.exec(
+      "tar",
+      ["-czf", `/dev/shm/${shmName}`, "--exclude=lost+found", "-C", PERSONAL_DRIVE_ROOT, "."],
+      { user: "root" }
+    );
+    if ((tar.exitCode ?? tar.code) !== 0) {
+      throw new Error((tar.stderr || "Could not pack /home/user").trim());
+    }
+    let bytes;
+    const shmFile = await vm.shm.open(shmName);
+    try {
+      bytes = new Uint8Array(await shmFile.read());
+    } finally {
+      if (typeof shmFile.close === "function") {
+        try { await shmFile.close(); } catch {}
+      }
+    }
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    const filename = `evision-drive-${stamp}.tar.gz`;
+    const blob = new Blob([bytes], { type: "application/gzip" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    if (filesRefs) filesRefs.statusEl.textContent = `Exported ${filename} (${formatBytes(bytes.length)})`;
+    showNoticeToast("Personal drive exported", `Downloaded ${filename} (${formatBytes(bytes.length)}).`, 4000);
+  } catch (err) {
+    showNoticeToast("Export failed", err?.message || String(err), 5000);
+    if (filesRefs) filesRefs.statusEl.textContent = "Export failed";
+  } finally {
+    vm.exec("rm", ["-f", "--", `/dev/shm/${shmName}`], { user: "root" }).catch(() => {});
+  }
+}
+
+async function importPersonalDriveTar(file) {
+  if (!file) return;
+  if (!vm || !vmReady) {
+    showNoticeToast("Linux VM is starting", "Wait until the VM finishes booting before importing a backup.");
+    return;
+  }
+  if (filesRefs) filesRefs.statusEl.textContent = `Importing ${file.name}...`;
+  const shmName = `ev_imp_${Date.now()}_${++filesShmSeq}.tar.gz`;
+  try {
+    const data = new Uint8Array(await file.arrayBuffer());
+    const shmFile = await vm.shm.create(shmName, data.length);
+    try {
+      const chunk = 2 * 1024 * 1024;
+      for (let off = 0; off < data.length; off += chunk) {
+        await shmFile.write(off, data.subarray(off, Math.min(data.length, off + chunk)));
+      }
+    } finally {
+      if (typeof shmFile.close === "function") {
+        try { await shmFile.close(); } catch {}
+      }
+    }
+    const ex = await vm.exec("tar", ["-xzf", `/dev/shm/${shmName}`, "-C", PERSONAL_DRIVE_ROOT], { user: "root" });
+    if ((ex.exitCode ?? ex.code) !== 0) {
+      throw new Error((ex.stderr || "Could not extract backup archive").trim());
+    }
+    await vm.exec("sync", [], { user: "root" }).catch(() => {});
+    await refreshPersonalDriveStats();
+    if (filesRefs) await refreshFilesWindow();
+    showNoticeToast("Backup restored", `Extracted ${file.name} into /home/user.`, 4200);
+  } catch (err) {
+    showNoticeToast("Import failed", err?.message || String(err), 5500);
+    if (filesRefs) filesRefs.statusEl.textContent = "Import failed";
+  } finally {
+    vm.exec("rm", ["-f", "--", `/dev/shm/${shmName}`], { user: "root" }).catch(() => {});
+  }
+}
+
+async function wipePersonalDrive() {
+  if (!hasOpfsLock) {
+    showNoticeToast(
+      "Drive locked by another tab",
+      "Close the other evision.app tab and reload before wiping the persistent personal drive.",
+      6000
+    );
+    return;
+  }
+  clearSuspendedToast();
+  setStatus("busy", "Wiping personal drive...");
+  vmReady = false;
+  vmSuspended = false;
+  if (pgRunBtn) pgRunBtn.disabled = true;
+
+  await clearVmSession();
+  try { livebookProc?.kill?.(); } catch {}
+  try { livebookBridge?.destroy?.(); } catch {}
+  livebookProc = null;
+  livebookBridge = null;
+  livebookState = "idle";
+  livebookStartPromise = null;
+  livebookRecoverPromise = null;
+  livebookMounted = false;
+  livebookNotebooksSynced = false;
+  livebookBootSec = null;
+  if (wm.windows.has("livebook")) wm.close("livebook");
+
+  try { vm?.stop?.(); } catch {}
+  vm = null;
+  daemon = null;
+  daemonWriter = null;
+  pendingEvals.clear();
+  evalBusy = false;
+
+  try {
+    await resetDataDisk({ name: "evision_personal_drive", backend: "opfs" });
+  } catch (err) {
+    console.warn("[resetDataDisk evision_personal_drive]", err);
+  }
+  configuredDriveGiB = 8;
+  localStorage.setItem("evision_drive_gib", "8");
+
+  for (const tw of terminalWindows.values()) {
+    for (const tab of tw.tabs) {
+      tab.shell = null;
+      tab.connected = false;
+      tab.term.clear();
+    }
+  }
+  showNoticeToast("Personal drive wiped", "Reset /home/user OPFS drive cleanly. Rebooting...", 4500);
+  await bootVM({ fresh: true });
+}
+
 async function downloadGuestFile(fullPath, fileName) {
   if (!vm || !vmReady) return;
   if (filesRefs) filesRefs.statusEl.textContent = `Preparing ${fileName}...`;
@@ -3143,7 +3418,7 @@ async function refreshFilesWindow() {
       <div class="files-empty">
         <div class="files-empty-ico">${ICONS.driveLarge}</div>
         <h3>Mounting personal drive</h3>
-        <p>Waiting for Linux to finish mounting your 8 GiB local OPFS drive at /home/user.</p>
+        <p>Waiting for Linux to finish mounting your ${configuredDriveGiB} GiB local OPFS drive at /home/user.</p>
       </div>
     `;
     filesRefs.statusEl.textContent = "Waiting for VM...";
@@ -3172,7 +3447,7 @@ async function refreshFilesWindow() {
         <h3>${isPersonal ? "Your personal drive is empty" : "This folder is empty"}</h3>
         <p>${
           isPersonal
-            ? "Drop files here or click Upload. Everything in /home/user is saved locally in your browser (8 GiB sparse OPFS) and persists across reloads and system updates."
+            ? `Drop files here or click Upload. Everything in /home/user is saved locally in your browser (${configuredDriveGiB} GiB sparse OPFS) and persists across reloads and system updates.`
             : "Drop files here or click Upload to add files to this directory."
         }</p>
         <button class="btn primary sm" id="files-empty-upload">${ICONS.upload}<span>Upload Files</span></button>
@@ -3338,7 +3613,7 @@ function openFilesWindow(initialDir = null) {
   btnRootDrive.className = "files-root-btn";
   btnRootDrive.type = "button";
   btnRootDrive.innerHTML = `${ICONS.drive}<span>My Drive</span>`;
-  btnRootDrive.title = "Personal 8 GiB OPFS partition (/home/user)";
+  btnRootDrive.title = `Personal ${configuredDriveGiB} GiB OPFS partition (/home/user)`;
   btnRootDrive.addEventListener("click", () => {
     filesCurrentDir = PERSONAL_DRIVE_ROOT;
     hideFilesInlineBar();
@@ -3385,6 +3660,32 @@ function openFilesWindow(initialDir = null) {
   btnNewFolder.innerHTML = `${ICONS.folderPlus}<span>New Folder</span>`;
   btnNewFolder.addEventListener("click", () => showNewFolderBar());
 
+  const importTarInput = document.createElement("input");
+  importTarInput.type = "file";
+  importTarInput.accept = ".gz,.tgz";
+  importTarInput.style.display = "none";
+  importTarInput.addEventListener("change", () => {
+    const f = importTarInput.files?.[0];
+    if (f) {
+      importPersonalDriveTar(f);
+      importTarInput.value = "";
+    }
+  });
+
+  const btnExportDrive = document.createElement("button");
+  btnExportDrive.className = "btn sm";
+  btnExportDrive.type = "button";
+  btnExportDrive.title = "Export /home/user as .tar.gz backup";
+  btnExportDrive.innerHTML = `${ICONS.download}<span>Export</span>`;
+  btnExportDrive.addEventListener("click", () => exportPersonalDriveTar());
+
+  const btnImportDrive = document.createElement("button");
+  btnImportDrive.className = "btn sm";
+  btnImportDrive.type = "button";
+  btnImportDrive.title = "Restore a .tar.gz backup into /home/user";
+  btnImportDrive.innerHTML = `${ICONS.upload}<span>Import</span>`;
+  btnImportDrive.addEventListener("click", () => importTarInput.click());
+
   const btnRefresh = document.createElement("button");
   btnRefresh.className = "btn sm";
   btnRefresh.type = "button";
@@ -3396,8 +3697,11 @@ function openFilesWindow(initialDir = null) {
   });
 
   actions.appendChild(uploadInput);
+  actions.appendChild(importTarInput);
   actions.appendChild(btnUpload);
   actions.appendChild(btnNewFolder);
+  actions.appendChild(btnExportDrive);
+  actions.appendChild(btnImportDrive);
   actions.appendChild(btnRefresh);
 
   toolbar.appendChild(roots);
@@ -3696,7 +4000,7 @@ async function checkForUpdatesNow(manual = false) {
   ]);
 
   const imgChanged = Boolean(latestManifest && !activeManifest?.fallback && manifestHasNewerImages(latestManifest, activeManifest));
-  const appChanged = Boolean(latestApp?.appVersion && runningAppVersion && latestApp.appVersion !== runningAppVersion);
+  const appChanged = Boolean(appVersionLoaded && latestApp?.appVersion && runningAppVersion && latestApp.appVersion !== runningAppVersion);
 
   if (imgChanged || appChanged) {
     const ver = (imgChanged ? latestManifest?.version : latestApp?.appVersion) || latestApp?.appVersion || "new";
@@ -3789,14 +4093,39 @@ function openMachineWindow() {
       <div class="stat-box"><div class="k">EROFS Streamed Read</div><div class="v" id="ms-read">-</div></div>
     </div>
 
+    <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div>
+          <div class="label">Personal Drive & System Cache</div>
+          <div class="desc" id="ms-drive-desc">${configuredDriveGiB} GiB local OPFS drive at /home/user (also linked at /workspace/my-files). Clearing caches never touches your personal drive.</div>
+        </div>
+        <div class="seg-group" style="flex-wrap:wrap;">
+          <button class="btn sm" id="ms-btn-open-files">Open Files</button>
+          <button class="btn sm" id="ms-btn-export-drive">Export .tar.gz</button>
+          <button class="btn sm" id="ms-btn-import-drive">Import .tar.gz</button>
+          <button class="btn sm" id="ms-btn-clear-cache">Clear Cache</button>
+          <button class="btn sm" id="ms-btn-wipe-drive" style="color:var(--red);">Wipe Drive</button>
+        </div>
+      </div>
+      <input id="ms-imp-drive-file" type="file" accept=".gz,.tgz" style="display:none;" />
+      <div id="ms-wipe-confirm" style="display:none;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid rgba(220,38,38,0.35);background:rgba(220,38,38,0.08);font-size:12px;">
+        <span>Erase all files in /home/user OPFS drive and reboot cleanly? Export a backup first if needed.</span>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button class="btn sm" id="ms-btn-wipe-cancel">Cancel</button>
+          <button class="btn sm" id="ms-btn-wipe-yes" style="background:var(--red);border-color:var(--red);color:#fff;font-weight:600;">Confirm Wipe</button>
+        </div>
+      </div>
+    </div>
+
     <div class="setting-row">
       <div>
-        <div class="label">Personal Drive & System Cache</div>
-        <div class="desc">8 GiB local OPFS drive at /home/user (also linked at /workspace/my-files). Clearing caches never touches your personal drive.</div>
+        <div class="label">Personal Drive Size (OPFS)</div>
+        <div class="desc" id="ms-drive-size-desc">Sparse local ext4 capacity (uses only bytes written). Growing applies on reboot.</div>
       </div>
-      <div class="seg-group">
-        <button class="btn sm" id="ms-btn-open-files">Open Files</button>
-        <button class="btn sm" id="ms-btn-clear-cache">Clear Cache</button>
+      <div class="seg-group" id="seg-drive-gib">
+        <button class="btn sm" data-gib="8">8 GiB</button>
+        <button class="btn sm" data-gib="16">16 GiB</button>
+        <button class="btn sm" data-gib="32">32 GiB</button>
       </div>
     </div>
 
@@ -3895,11 +4224,47 @@ function openMachineWindow() {
     segTheme: body.querySelector("#seg-theme"),
     segWp: body.querySelector("#seg-wp"),
     segCpus: body.querySelector("#seg-cpus"),
+    segDriveGib: body.querySelector("#seg-drive-gib"),
     cpuDesc: body.querySelector("#ms-cpu-desc"),
+    driveSizeDesc: body.querySelector("#ms-drive-size-desc"),
   };
 
   body.querySelector("#ms-btn-open-files").addEventListener("click", () => openFilesWindow(PERSONAL_DRIVE_ROOT));
+  body.querySelector("#ms-btn-export-drive").addEventListener("click", () => exportPersonalDriveTar());
+  const msImpFile = body.querySelector("#ms-imp-drive-file");
+  body.querySelector("#ms-btn-import-drive").addEventListener("click", () => msImpFile.click());
+  msImpFile.addEventListener("change", () => {
+    const f = msImpFile.files?.[0];
+    if (f) {
+      importPersonalDriveTar(f);
+      msImpFile.value = "";
+    }
+  });
   body.querySelector("#ms-btn-clear-cache").addEventListener("click", () => clearSystemCaches());
+  const wipeConfirm = body.querySelector("#ms-wipe-confirm");
+  body.querySelector("#ms-btn-wipe-drive").addEventListener("click", () => {
+    wipeConfirm.style.display = "flex";
+  });
+  body.querySelector("#ms-btn-wipe-cancel").addEventListener("click", () => {
+    wipeConfirm.style.display = "none";
+  });
+  body.querySelector("#ms-btn-wipe-yes").addEventListener("click", () => {
+    wipeConfirm.style.display = "none";
+    wipePersonalDrive();
+  });
+
+  machineStatEls.segDriveGib.querySelectorAll("[data-gib]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextGiB = Number(btn.dataset.gib);
+      if (nextGiB !== 8 && nextGiB !== 16 && nextGiB !== 32) return;
+      configuredDriveGiB = nextGiB;
+      localStorage.setItem("evision_drive_gib", String(configuredDriveGiB));
+      syncMachineSettingsUI();
+      if (machineStatEls.driveSizeDesc) {
+        machineStatEls.driveSizeDesc.textContent = `Configured ${configuredDriveGiB} GiB, click Reboot VM to apply online growfs.`;
+      }
+    });
+  });
 
   machineStatEls.segCpus.querySelectorAll("[data-cpus]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -3988,6 +4353,9 @@ function syncMachineSettingsUI() {
   machineStatEls.segCpus?.querySelectorAll("[data-cpus]").forEach((b) => {
     b.classList.toggle("active", Number(b.dataset.cpus) === configuredCpus);
   });
+  machineStatEls.segDriveGib?.querySelectorAll("[data-gib]").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.gib) === configuredDriveGiB);
+  });
 }
 
 function updateMachineStats() {
@@ -4023,6 +4391,53 @@ function updateMachineStats() {
 // ==========================================================================
 // 6. Persistent BEAM Daemon, VM Snapshot Suspend/Resume & Lifecycle
 // ==========================================================================
+async function acquireEvisionOpfsLock() {
+  if (opfsLockAcquired) return hasOpfsLock;
+  if (!navigator.locks || typeof navigator.locks.request !== "function") {
+    hasOpfsLock = true;
+    opfsLockAcquired = true;
+    return true;
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const acquired = await new Promise((resolve) => {
+      navigator.locks
+        .request("evision_vm_host_v1", { ifAvailable: true }, (lock) => {
+          if (!lock) {
+            resolve(false);
+            return;
+          }
+          resolve(true);
+          return new Promise((release) => {
+            releaseOpfsLock = release;
+          });
+        })
+        .catch(() => resolve(true));
+    });
+    if (acquired) {
+      hasOpfsLock = true;
+      opfsLockAcquired = true;
+      window.addEventListener(
+        "pagehide",
+        () => {
+          if (releaseOpfsLock) {
+            try { releaseOpfsLock(); } catch {}
+            releaseOpfsLock = null;
+          }
+        },
+        { once: true }
+      );
+      return true;
+    }
+    if (attempt < 2) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+
+  hasOpfsLock = false;
+  return false;
+}
+
 function buildKernelOptions({ manifest, cpus, hasWebGPU, restoreSnap = null }) {
   const netSpec = configuredWispUrl
     ? {
@@ -4041,20 +4456,22 @@ function buildKernelOptions({ manifest, cpus, hasWebGPU, restoreSnap = null }) {
   const lb = manifest.images.livebook;
 
   const distroSpec = deb.sha256 ? { kind: "http", url: deb.url, readOnly: true, sha256: deb.sha256 } : deb.url;
-
-  return {
-    distro: distroSpec,
-    disks: [
-      {
-        kind: "http",
-        url: ev.url,
-        readOnly: true,
-      },
-      {
-        kind: "http",
-        url: lb.url,
-        readOnly: true,
-      },
+  const disks = [
+    {
+      kind: "http",
+      url: ev.url,
+      readOnly: true,
+      ...(ev.sha256 ? { sha256: ev.sha256 } : {}),
+    },
+    {
+      kind: "http",
+      url: lb.url,
+      readOnly: true,
+      ...(lb.sha256 ? { sha256: lb.sha256 } : {}),
+    },
+  ];
+  if (hasOpfsLock) {
+    disks.push(
       {
         kind: "data",
         template: "bundled",
@@ -4068,10 +4485,15 @@ function buildKernelOptions({ manifest, cpus, hasWebGPU, restoreSnap = null }) {
         template: "bundled",
         backend: "opfs",
         name: "evision_personal_drive",
-        size: 8 * 1024 * 1024 * 1024, // 8 GiB sparse persistent OPFS personal drive (/home/user)
+        size: configuredDriveGiB * 1024 * 1024 * 1024, // Growable 8/16/32 GiB sparse OPFS personal drive (/home/user)
         optional: true,
-      },
-    ],
+      }
+    );
+  }
+
+  return {
+    distro: distroSpec,
+    disks,
     memoryMiB: 2048,
     memoryFallbackMiB: [1024, 512],
     worker: restoreSnap ? { transferRestore: true } : true,
@@ -4109,11 +4531,13 @@ async function reconnectResumedLivebook(savedMeta) {
         transport: livebookTransport,
         swUrl: "/sw.js",
         shimSourceUrl: "/bridge/ws_shim.js",
+        onServerDown: () => ensureLivebookHealthy(),
       });
       await livebookBridge.registerServiceWorker();
     }
     livebookState = "ready";
     livebookBootSec = "resumed";
+    await vm.exec("sh", ["-c", PROTECT_BEAM_OOM_CMD], { user: "root" }).catch(() => {});
 
     if (savedMeta.ui?.livebookOpen) {
       openLivebookWindow(savedMeta.ui.livebookRoute || "/");
@@ -4134,10 +4558,14 @@ async function bootVM({ fresh = false } = {}) {
     checkSupport(),
     probeWebGPU(),
     fetchAppVersion(),
+    acquireEvisionOpfsLock(),
   ]);
   const checkMs = Math.round(performance.now() - tCheck);
   activeHasWebGPU = hasWebGPU;
-  if (appVer?.appVersion) runningAppVersion = appVer.appVersion;
+  if (appVer?.appVersion) {
+    runningAppVersion = appVer.appVersion;
+    appVersionLoaded = true;
+  }
 
   if (!support.ok) {
     setStatus("error", "Browser unsupported (needs JSPI)");
@@ -4149,7 +4577,7 @@ async function bootVM({ fresh = false } = {}) {
   metrics.netState = configuredWispUrl ? `Wisp (${configuredWispUrl})` : "Offline";
 
   // 1. Attempt automatic restore if a single saved VM snapshot exists locally
-  if (!freshRequested) {
+  if (!freshRequested && hasOpfsLock) {
     const saved = await loadVmSession();
     const canResume =
       saved?.meta?.version === 2 &&
@@ -4177,6 +4605,7 @@ async function bootVM({ fresh = false } = {}) {
 
         // Consume snapshot now that the guest will write /data again
         await clearVmSession();
+        await vm.exec("sh", ["-c", ENABLE_ZRAM_SWAP_CMD], { user: "root" }).catch(() => {});
 
         metrics.bootMs = Math.round(performance.now() - tResume);
         const stats = vm.stats();
@@ -4326,7 +4755,8 @@ async function bootVM({ fresh = false } = {}) {
         'export XDG_CACHE_HOME="/data/cache"\n' +
         'export PYTHONX_CACHE_DIR="/data/cache/pythonx"\n' +
         'export EVISION_DRIVE="/home/user"\n' +
-        'EOF\n',
+        'EOF\n' +
+        ENABLE_ZRAM_SWAP_CMD,
     ],
     { user: "root" }
   );
@@ -4362,8 +4792,22 @@ async function bootVM({ fresh = false } = {}) {
     metrics.storageState = `OPFS (${opfsMatch[1]})`;
     mainTerm?.writeBootLine("OK", `Mounted /opt/evision (EROFS) + /data (${opfsMatch[1]} persistent OPFS)`, metrics.mountMs);
   } else {
-    metrics.storageState = "Memory (/workspace)";
-    mainTerm?.writeBootLine("OK", "Mounted /opt/evision (EROFS, lazy HTTP Range)", metrics.mountMs);
+    metrics.storageState = hasOpfsLock ? "Memory (/workspace)" : "Memory (OPFS locked by another tab)";
+    mainTerm?.writeBootLine(
+      "OK",
+      hasOpfsLock
+        ? "Mounted /opt/evision (EROFS, lazy HTTP Range)"
+        : "Mounted /opt/evision (EROFS); another evision.app tab holds local OPFS storage, using memory storage here",
+      metrics.mountMs
+    );
+    if (!hasOpfsLock) {
+      metrics.personalStorageState = "Memory (locked by another tab)";
+      showNoticeToast(
+        "Another evision.app tab is open",
+        "Local OPFS storage (/data and /home/user) is already locked by another tab. This tab is running in temporary memory mode; close the other tab and reload for persistent storage.",
+        8500
+      );
+    }
   }
 
   setStatus("busy", "Warming BEAM + OpenCV 5.1.0...");
@@ -4428,6 +4872,7 @@ async function startPlaygroundDaemon(mainTerm, { resumed = false, savedTtys = []
   });
 
   const ready = await readyPromise;
+  await vm.exec("sh", ["-c", PROTECT_BEAM_OOM_CMD], { user: "root" }).catch(() => {});
   metrics.warmupMs = Math.round(performance.now() - t0);
   metrics.daemonWarmupMs = ready.warmup_ms;
   metrics.otp = ready.otp;

@@ -9,6 +9,6 @@
     "dev": "python3 scripts/dev_server.py"
   },
   "dependencies": {
-    "unkernel": "0.3.0-261211-8c60aa6"
+    "unkernel": "https://github.com/cocoa-xu/unkernel/releases/download/v0.3.0-261216-7d5a86f/unkernel.tgz"
   }
 }

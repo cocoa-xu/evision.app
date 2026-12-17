@@ -44,7 +44,7 @@ const cpusParam = Number(params.get("cpus"));
 
 export const RUNTIME_CONFIG = {
   isLocal: local,
-  imageVersion: "1.2.0",
+  imageVersion: "1.2.1",
   imagesBase,
   manifestUrl,
   distros: {
@@ -59,6 +59,7 @@ export const RUNTIME_CONFIG = {
       ? undefined
       : {
           "raw.githubusercontent.com": "https://raw.githubusercontent.com",
+          "gist.githubusercontent.com": "https://gist.githubusercontent.com",
           "huggingface.co": "https://huggingface.co",
           "cdn.jsdelivr.net": "https://cdn.jsdelivr.net",
           "pypi.org": "https://pypi.org",

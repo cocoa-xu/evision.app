@@ -1048,6 +1048,10 @@ a.btn {
   position: relative;
   padding: 6px 8px;
   overflow: hidden;
+  background: #f8fafc;
+}
+:root[data-theme="dark"] .term-stage {
+  background: #0f131d;
 }
 .term-pane {
   position: absolute;

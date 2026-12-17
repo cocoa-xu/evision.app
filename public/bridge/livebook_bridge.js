@@ -2,15 +2,11 @@
 // livebook_bridge.js, Host-side HTTP/1.1 + Cookie Jar + RFC 6455 WebSocket
 // Bridge between Browser Service Worker / Iframe and unkernel's vm.connect(8080)
 //
-// Why vm.connect(port) directly instead of only vm.fetch()?
-//   1. Browser `new Request()` inside `vm.fetch()` strips forbidden headers
-//      (`Cookie`, `Origin`, `Referer`). Livebook requires `lb_session` cookies
-//      for CSRF + Phoenix LiveView + LivebookWeb.Socket (`connect_info`).
-//   2. `vm.connect(port)` gives us raw TCP duplex streams over vsock, enabling
-//      BOTH cookie-preserving HTTP/1.1 AND full-duplex binary RFC 6455 WebSocket
-//      tunnelling (needed for LiveView AND Kino JSViewChannel binary frames).
-//   3. Also supports `transport: "longpoll"` (zero WebSocket, pure HTTP LongPoll)
-//      because our Livebook build enables `longpoll:` on `/live` and `/socket`.
+// Features:
+//   - Bounded 6-slot guest HTTP concurrency semaphore to prevent vsock bursts
+//   - Automatic retry on transient EOF / vsock reset + ECONNREFUSED recovery hook
+//   - Full-duplex binary RFC 6455 WebSocket tunnelling for LiveView & Kino
+//   - Service Worker self-healing probe + 20s keepalive registration ping
 // ============================================================================
 
 const latin1Enc = (s) => {
@@ -151,8 +147,32 @@ export class CookieJar {
   }
 }
 
+// ---------- Bounded Guest HTTP Semaphore ----------
+const MAX_CONCURRENT_GUEST_HTTP = 6;
+let activeGuestHttp = 0;
+const guestHttpQueue = [];
+
+function withGuestHttpSlot(fn) {
+  return new Promise((resolve, reject) => {
+    const run = async () => {
+      activeGuestHttp++;
+      try {
+        resolve(await fn());
+      } catch (err) {
+        reject(err);
+      } finally {
+        activeGuestHttp--;
+        const next = guestHttpQueue.shift();
+        if (next) next();
+      }
+    };
+    if (activeGuestHttp < MAX_CONCURRENT_GUEST_HTTP) run();
+    else guestHttpQueue.push(run);
+  });
+}
+
 // ---------- Raw HTTP/1.1 Request over vm.connect(port) ----------
-export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "127.0.0.1:8080") {
+async function guestHttpRequestOnce(vm, port, req, cookieJar, hostHeader = "127.0.0.1:8080") {
   const sock = await vm.connect(port);
   const writer = sock.writable.getWriter();
   const sb = new StreamBuffer(sock.readable.getReader());
@@ -249,13 +269,43 @@ export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "1
 
     return { status, statusText, headers, body };
   } finally {
-    try {
-      writer.releaseLock();
-    } catch {}
-    try {
-      sock.close();
-    } catch {}
+    try { writer.releaseLock(); } catch {}
+    try { sock.close(); } catch {}
   }
+}
+
+export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "127.0.0.1:8080", opts = {}) {
+  const method = (req.method || "GET").toUpperCase();
+  const idempotent = method === "GET" || method === "HEAD";
+  const maxAttempts = idempotent ? 4 : 2;
+  const onServerDown = typeof opts.onServerDown === "function" ? opts.onServerDown : null;
+  let recoveredOnce = false;
+  let lastErr;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await withGuestHttpSlot(() => guestHttpRequestOnce(vm, port, req, cookieJar, hostHeader));
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || err);
+      const isConnRefused = msg.includes("ECONNREFUSED") || msg.includes("Connection refused");
+      if (isConnRefused && onServerDown && !recoveredOnce) {
+        recoveredOnce = true;
+        try {
+          await onServerDown();
+          continue;
+        } catch {}
+      }
+      const retryable =
+        isConnRefused ||
+        msg.includes("Guest closed connection before HTTP response headers") ||
+        msg.includes("Unexpected EOF") ||
+        msg.includes("reset") ||
+        msg.includes("closed");
+      if ((!idempotent && !isConnRefused) || !retryable || attempt + 1 >= maxAttempts) throw err;
+      await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
 }
 
 // ---------- RFC 6455 WebSocket Frame Encoder / Decoder over vm.connect(port) ----------
@@ -322,8 +372,36 @@ async function readServerWsFrame(sb) {
   return { fin, opcode, payload };
 }
 
-async function openGuestWebSocket(vm, port, path, protocols, origin, cookieJar, clientPort, hostHeader) {
-  const sock = await vm.connect(port);
+async function openGuestWebSocket(vm, port, path, protocols, origin, cookieJar, clientPort, hostHeader, opts = {}) {
+  const onServerDown = typeof opts.onServerDown === "function" ? opts.onServerDown : null;
+  let sock;
+  try {
+    sock = await vm.connect(port);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if ((msg.includes("ECONNREFUSED") || msg.includes("Connection refused")) && onServerDown) {
+      try {
+        await onServerDown();
+        sock = await vm.connect(port);
+      } catch (retryErr) {
+        const rMsg = String(retryErr?.message || retryErr);
+        try {
+          clientPort.postMessage({ type: "error", message: rMsg });
+          clientPort.postMessage({ type: "close", code: 1006, reason: rMsg, wasClean: false });
+          clientPort.close();
+        } catch {}
+        return;
+      }
+    } else {
+      try {
+        clientPort.postMessage({ type: "error", message: msg });
+        clientPort.postMessage({ type: "close", code: 1006, reason: msg, wasClean: false });
+        clientPort.close();
+      } catch {}
+      return;
+    }
+  }
+
   const writer = sock.writable.getWriter();
   const sb = new StreamBuffer(sock.readable.getReader());
   const utf8Dec = new TextDecoder();
@@ -337,12 +415,8 @@ async function openGuestWebSocket(vm, port, path, protocols, origin, cookieJar, 
       clientPort.postMessage({ type: "close", code, reason, wasClean });
       clientPort.close();
     } catch {}
-    try {
-      writer.releaseLock();
-    } catch {}
-    try {
-      sock.close();
-    } catch {}
+    try { writer.releaseLock(); } catch {}
+    try { sock.close(); } catch {}
   };
 
   try {
@@ -420,11 +494,10 @@ async function openGuestWebSocket(vm, port, path, protocols, origin, cookieJar, 
       }
 
       if (frame.opcode === 0x9) {
-        // Ping -> Pong
         await writer.write(encodeClientWsFrame(0xA, frame.payload)).catch(() => {});
         continue;
       }
-      if (frame.opcode === 0xA) continue; // Pong
+      if (frame.opcode === 0xA) continue;
       if (frame.opcode === 0x8) {
         let code = 1000;
         let reason = "";
@@ -490,19 +563,33 @@ export function createLivebookBridge({
   transport = "websocket", // "websocket" | "longpoll"
   swUrl = "/sw.js",
   shimSourceUrl = "/bridge/ws_shim.js",
+  onServerDown = null,
 }) {
   const cookieJar = new CookieJar();
   const hostHeader = typeof location !== "undefined" ? location.host : `127.0.0.1:${port}`;
+  let currentTransport = transport;
+  let swPingTimer = null;
 
   const onSwMessage = async (event) => {
     const msg = event.data;
-    if (!msg || msg.type !== "livebook-http-request") return;
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "livebook-bridge-probe") {
+      const replyPort = event.ports[0];
+      if (replyPort) {
+        replyPort.postMessage({ role: "host", transport: currentTransport });
+        replyPort.close();
+      }
+      return;
+    }
+
+    if (msg.type !== "livebook-http-request") return;
     const replyPort = event.ports[0];
     if (!replyPort) return;
 
     try {
       const targetPort = msg.path && msg.path.startsWith("/iframe/") ? iframePort : port;
-      const res = await guestHttpRequest(vm, targetPort, msg, cookieJar, hostHeader);
+      const res = await guestHttpRequest(vm, targetPort, msg, cookieJar, hostHeader, { onServerDown });
       const bodyBuf = res.body.buffer.slice(res.body.byteOffset, res.body.byteOffset + res.body.byteLength);
       replyPort.postMessage(
         { status: res.status, statusText: res.statusText, headers: res.headers, body: bodyBuf },
@@ -519,10 +606,10 @@ export function createLivebookBridge({
     if (!msg || msg.type !== "livebook-ws-open") return;
     const clientPort = event.ports[0];
     if (!clientPort) return;
-    openGuestWebSocket(vm, port, msg.path, msg.protocols, msg.origin, cookieJar, clientPort, hostHeader);
+    openGuestWebSocket(vm, port, msg.path, msg.protocols, msg.origin, cookieJar, clientPort, hostHeader, {
+      onServerDown,
+    });
   };
-
-  let currentTransport = transport;
 
   async function registerServiceWorker() {
     if (!("serviceWorker" in navigator)) {
@@ -533,6 +620,7 @@ export function createLivebookBridge({
     }
 
     const reg = await navigator.serviceWorker.register(swUrl, { scope: "/" });
+    reg.update().catch(() => {});
     await navigator.serviceWorker.ready;
 
     // Wait until this page is controlled (handles first-visit activation)
@@ -547,6 +635,17 @@ export function createLivebookBridge({
 
     // Register this page as the active host bridge for sw.js
     const ack = await sendBridgeConfig(currentTransport);
+    if (!swPingTimer) {
+      swPingTimer = setInterval(() => {
+        try {
+          navigator.serviceWorker.controller?.postMessage({
+            type: "livebook-bridge-register",
+            transport: currentTransport,
+            shimSourceUrl,
+          });
+        } catch {}
+      }, 20000);
+    }
     return { registration: reg, ack };
   }
 
@@ -557,7 +656,10 @@ export function createLivebookBridge({
     }
     return new Promise((resolve) => {
       const mc = new MessageChannel();
-      mc.port1.onmessage = (ev) => resolve(ev.data);
+      mc.port1.onmessage = (ev) => {
+        mc.port1.close();
+        resolve(ev.data);
+      };
       navigator.serviceWorker.controller.postMessage(
         { type: "livebook-bridge-register", transport: currentTransport, shimSourceUrl },
         [mc.port2]
@@ -578,8 +680,15 @@ export function createLivebookBridge({
   }
 
   function destroy() {
+    if (swPingTimer) {
+      clearInterval(swPingTimer);
+      swPingTimer = null;
+    }
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.removeEventListener("message", onSwMessage);
+      try {
+        navigator.serviceWorker.controller?.postMessage({ type: "livebook-bridge-unregister" });
+      } catch {}
     }
     window.removeEventListener("message", onWindowMessage);
   }
